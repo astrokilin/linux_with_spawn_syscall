@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <errno.h>
 
-#define SYS_spawn 471
+#define SYS_spawn 472
 
 int main() {
     const char *msg = "Hello from sys_spawn!";
