@@ -1,53 +1,59 @@
 SHELL := /bin/bash
 
 # ==========================================================
-#                          source                          
+#                          source
 # ==========================================================
 
-SIMPLE_INIT     := $(CURDIR)/my_init.sh
+SIMPLE_INIT := $(CURDIR)/my_init.sh
 TEST_BINARY_SRC := $(CURDIR)/binary_to_test_my_syscall.c
-KERNEL_PATCH    := $(CURDIR)/linux.patch
+KERNEL_PATCH := $(CURDIR)/linux.patch
 
 # ==========================================================
-#                        build paths                        
+#                       build options
+# ==========================================================
+
+SPAWN_KERNEL_BRANCH := my_spawn_implementation
+
+KERNEL_SRC := https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+KERNEL_TAG := v7.0
+
+MUSL_SRC := https://git.musl-libc.org/git/musl
+MUSL_TAG := v1.2.6
+
+BUSYBOX_SRC := https://github.com/mirror/busybox.git
+BUSYBOX_TAG := 1_36_1
+
+JOBS := $(shell nproc)
+
+CC := $(MUSL_PREFIX)/bin/musl-gcc
+KERNEL_CC := gcc
+
+.PHONY: run clean
+
+# ==========================================================
+#                        build paths
 # ==========================================================
 
 BUILD := $(CURDIR)/build
 
-LINUX     := $(BUILD)/linux
+LINUX := $(BUILD)/linux
 LINUX_OUT := $(BUILD)/linux-out
-BUSYBOX   := $(BUILD)/busybox
-MUSL      := $(BUILD)/musl
-APP       := $(BUILD)/app
+BUSYBOX := $(BUILD)/busybox
+MUSL := $(BUILD)/musl
+APP := $(BUILD)/app
 
 MUSL_PREFIX := $(BUILD)/toolchain
 
 INITRAMFS_DIR := $(BUILD)/initramfs
 INITRAMFS_IMG := $(BUILD)/initramfs.cpio.gz
 
-KERNEL_IMG     := $(LINUX_OUT)/arch/x86/boot/bzImage
+KERNEL_IMG := $(LINUX_OUT)/arch/x86/boot/bzImage
 KERNEL_HEADERS := $(LINUX_OUT)/headers
 
 TEST_BINARY := $(APP)/mytest
 
 # ==========================================================
-#                       build options                       
-# ==========================================================
-
-SPAWN_KERNEL_BRANCH := my_spawn_implementation
-
-KERNEL_TAG := v7.0
-MUSL_TAG := v1.2.6
-BUSYBOX_TAG := 1_36_1
-JOBS := $(shell nproc)
-
-CC := $(MUSL_PREFIX)/bin/musl-gcc
-KERNEL_CC := gcc
-
-all: run
-
-# ==========================================================
-#             rebuild kernel when patch changes             
+#             rebuild kernel when patch changes
 # ==========================================================
 
 PATCH_STAMP := $(BUILD)/.patch.hash
@@ -57,12 +63,11 @@ $(PATCH_STAMP): $(KERNEL_PATCH)
 	sha256sum $(KERNEL_PATCH) > $@
 
 # ==========================================================
-#                 Musl (libc and toolchain)                 
+#                 Musl (libc and toolchain)
 # ==========================================================
 
 $(BUILD)/musl/.built: $(KERNEL_HEADERS)/.done
-	test -d $(MUSL) || git clone --depth 1 --branch $(MUSL_TAG) \
-		https://git.musl-libc.org/git/musl $(MUSL)
+	test -d $(MUSL) || git clone --depth 1 --branch $(MUSL_TAG) $(MUSL_SRC) $(MUSL)
 	cd $(MUSL) && git checkout $(MUSL_TAG)
 	cd $(MUSL) && ./configure \
 		--prefix=$(MUSL_PREFIX) \
@@ -73,12 +78,11 @@ $(BUILD)/musl/.built: $(KERNEL_HEADERS)/.done
 	touch $@
 
 # ==========================================================
-#                  Busybox (static build)                  
+#                  Busybox (static build)
 # ==========================================================
 
 $(BUSYBOX)/.cloned:
-	test -d $(BUSYBOX) || git clone --depth 1 --branch $(BUSYBOX_TAG) \
-		https://github.com/mirror/busybox.git $(BUSYBOX)
+	test -d $(BUSYBOX) || git clone --depth 1 --branch $(BUSYBOX_TAG) $(BUSYBOX_SRC) $(BUSYBOX)
 	cd $(BUSYBOX) && git checkout $(BUSYBOX_TAG)
 	cd $(BUSYBOX) && make distclean || true
 	mkdir -p $(dir $@)
@@ -121,14 +125,14 @@ $(BUSYBOX)/.config: $(BUSYBOX)/.cloned
 		.config
 	# Ensure config is consistent
 	cd $(BUSYBOX) && yes "" | make oldconfig
-	
+
 $(BUSYBOX)/.built: $(BUILD)/musl/.built $(KERNEL_HEADERS)/.done $(BUSYBOX)/.config
 	cd $(BUSYBOX) && make -j$(JOBS) CC=$(CC) CFLAGS="-I$(KERNEL_HEADERS)/include"
 	mkdir -p $(dir $@)
 	touch $@
 
 # ==========================================================
-#                    Syscall test binary                    
+#                    Syscall test binary
 # ==========================================================
 
 $(TEST_BINARY): $(BUILD)/musl/.built $(TEST_BINARY_SRC)
@@ -136,13 +140,11 @@ $(TEST_BINARY): $(BUILD)/musl/.built $(TEST_BINARY_SRC)
 	$(CC) -static $(TEST_BINARY_SRC) -o $@
 
 # ==========================================================
-#                       Linux Kernel                       
+#                       Linux Kernel
 # ==========================================================
 
 $(LINUX)/.cloned:
-	test -d $(LINUX) || git clone --depth 1 --branch $(KERNEL_TAG) \
-		https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
-		$(LINUX)
+	test -d $(LINUX) || git clone --depth 1 --branch $(KERNEL_TAG) $(KERNEL_SRC) $(LINUX)
 	cd $(LINUX) && git checkout $(KERNEL_TAG)
 	mkdir -p $(dir $@)
 	touch $@
@@ -156,9 +158,9 @@ $(LINUX_OUT)/.patched: $(LINUX)/.cloned
 	cd $(LINUX) && \
 		git fetch --all && \
 		(git show-ref --verify --quiet refs/heads/$(SPAWN_KERNEL_BRANCH) || \
-		 (git checkout $(KERNEL_TAG) && \
-		  git checkout -b $(SPAWN_KERNEL_BRANCH) && \
-		  git apply --3way $(CURDIR)/linux.patch))
+		(git checkout $(KERNEL_TAG) && \
+		git checkout -b $(SPAWN_KERNEL_BRANCH) && \
+		git apply --3way $(CURDIR)/linux.patch))
 	touch $@
 
 $(KERNEL_IMG): $(SPAWN_SYSCALL_DST) $(LINUX_OUT)/.config $(LINUX_OUT)/.patched
@@ -173,11 +175,11 @@ $(KERNEL_HEADERS)/.done: $(LINUX_OUT)/.prepared
 	mkdir -p $(KERNEL_HEADERS)
 	cd $(LINUX) && \
 		make O=$(LINUX_OUT) headers_install \
-			INSTALL_HDR_PATH=$(KERNEL_HEADERS)
+		INSTALL_HDR_PATH=$(KERNEL_HEADERS)
 	touch $@
 
 # ==========================================================
-#                         INITRAMFS                         
+#                         INITRAMFS
 # ==========================================================
 
 $(INITRAMFS_IMG): $(BUSYBOX)/.built $(TEST_BINARY) $(SIMPLE_INIT)
@@ -190,7 +192,7 @@ $(INITRAMFS_IMG): $(BUSYBOX)/.built $(TEST_BINARY) $(SIMPLE_INIT)
 	find . | cpio -o -H newc | gzip > $(INITRAMFS_IMG)
 
 # ==========================================================
-#                        Run in QEMU                        
+#                        Run in QEMU
 # ==========================================================
 
 run: $(KERNEL_IMG) $(INITRAMFS_IMG)
@@ -201,7 +203,7 @@ run: $(KERNEL_IMG) $(INITRAMFS_IMG)
 		-nographic
 
 # ==========================================================
-#                           Clean                           
+#                           Clean
 # ==========================================================
 
 clean:
