@@ -21,6 +21,87 @@ index 02bd6ddb6..725fc831a 100644
 +
 +asmlinkage long sys_spawn(const char __user *user_str);
  #endif
+diff --git a/include/uapi/linux/spawn.h b/include/uapi/linux/spawn.h
+new file mode 100644
+index 000000000..e28eb7f51
+--- /dev/null
++++ b/include/uapi/linux/spawn.h
+@@ -0,0 +1,75 @@
++#ifndef _UAPI_LINUX_SPAWN_H
++#define _UAPI_LINUX_SPAWN_H
++
++#include <linux/types.h>
++
++/* ABI */
++#define SPAWN_ABI_VERSION 1
++
++struct spawn_args {
++    __u64 size;          /* total buffer size */
++    __u64 version;       /* SPAWN_ABI_VERSION */
++};
++
++struct spawn_attr {
++    __u64 next_attr_offset; /* zero in last attrubute */
++    __u32 type;
++        #define SPAWN_ATTR_PATH  1
++        #define SPAWN_ATTR_ARGS  2
++        #define SPAWN_ATTR_ENVP  3
++        #define SPAWN_ATTR_FD    4
++};
++
++/* PATH: 
++ * [spawn_attr][spawn_path_block][char path[]]
++ */
++struct spawn_path_block {
++    __u64 string_len;
++};
++
++/*
++ * ARGS:
++ * [spawn_attr][spawn_args_block]
++ * [__u32 offsets[argc]]  // offsets into string table
++ * [char strings[]]
++ */
++struct spawn_args_block {
++    __u64 strtab_size;
++    __u32 argc;
++};
++
++/*
++ * ENVP:
++ * [spawn_attr][spawn_env_block]
++ * [__u32 offsets[count]] // offsets into string table
++ * [char strings[]]
++ */
++struct spawn_env_block {
++    __u64 count;
++    __u64 strtab_size;
++};
++
++/*
++ * FD block:
++ * [spawn_attr][spawn_fd_block][struct spawn_fd_entry[]][char path_strings[]]
++ */
++struct spawn_fd_block {
++    __u64 count;
++    __u64 size; /* size of struct spawn_fd_entry[] + path_strings_tbl */
++};
++
++/* FD table */
++struct spawn_fd_entry {
++    __s32 dst_fd;
++    __u32 entry_type;
++        #define SPAWN_FD_INHERIT 0
++        #define SPAWN_FD_DUP     1
++        #define SPAWN_FD_OPEN    2
++
++    union {
++        __s32 src_fd;
++        __u32 path_off;  /* OPEN: offset to path string */
++    };
++};
++
++#endif /* _UAPI_LINUX_SPAWN_H */
 diff --git a/kernel/Makefile b/kernel/Makefile
 index 678598201..acf67c65f 100644
 --- a/kernel/Makefile
@@ -37,27 +118,577 @@ index 678598201..acf67c65f 100644
  obj-$(CONFIG_VHOST_TASK) += vhost_task.o
 diff --git a/kernel/sys_spawn.c b/kernel/sys_spawn.c
 new file mode 100644
-index 000000000..a96e31f1e
+index 000000000..8a67c7a41
 --- /dev/null
 +++ b/kernel/sys_spawn.c
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,570 @@
++// SPDX-License-Identifier: GPL-2.0
++
 +#include <linux/syscalls.h>
 +#include <linux/uaccess.h>
++#include <linux/slab.h>
 +#include <linux/kernel.h>
++#include <linux/errno.h>
++#include <linux/sched/task.h>
++#include <linux/signal.h>
++#include <linux/string.h>
 +
-+SYSCALL_DEFINE1(spawn, const char __user *, user_str)
++#include <uapi/spawn.h>
++
++#define SPAWN_PARSED_PATH   (1)
++#define SPAWN_PARSED_ARGS   (1 << 1)
++#define SPAWN_PARSED_ENVP   (1 << 2)
++#define SPAWN_PARSED_FD     (1 << 3)
++
++#define SPAWN_MAX_SIZE  (1UL << 20)
++#define SPAWN_MAX_ARGS  4096
++#define SPAWN_MAX_ENVS  4096
++
++#define spwn_log(fmt) "[spawn]: " fmt
++
++/*
++ * Kernel-internal execution state for one sys_spawn() call.
++ */
++struct spawn_data {
++	u8 *spawn_payload;
++	size_t spawn_payload_size;
++
++	char *path;
++	char **argv; /* kernel allocated */
++	char **envp; /* kernel allocated */
++
++	struct spawn_fd_block *fd_block;
++	size_t fd_block_size;
++
++	int child_result;
++};
++
++/*
++ * Return kernel pointer into copied spawn buffer, with range checks
++ */
++static inline void *spawn_ptr(struct spawn_data *d, size_t offset, size_t len)
 +{
-+    char buf[256];
++	if (len > d->spawn_payload_size - offset)
++		return NULL;
 +
-+    if (!user_str)
++	return d->spawn_payload + offset;
++}
++
++/*
++ * Free only kernel-owned temporary objects.
++ */
++static inline void spawn_free_data(struct spawn_data *d)
++{
++	if (!d)
++		return;
++
++	kfree(d->argv);
++	kfree(d->envp);
++	kfree(d->spawn_payload);
++	kfree(d);
++}
++
++/*
++ * Validate and parse SPAWN_ATTR_PATH.
++ *
++ * Expected layout:
++ *
++ *   [struct spawn_path]
++ *   [char path[]]
++ *
++ * This parser does not copy path.
++ * It requires the path string to be NUL-terminated inside payload.
++ */
++static int spawn_parse_path(struct spawn_data *d,
++			    size_t payload_off,
++			    size_t payload_size)
++{
++	struct spawn_path_block *p;
++	char *path_string;
++
++	if (payload_size < sizeof(*p))
++		return -EINVAL;
++
++	p = spawn_ptr(d, payload_off, sizeof(*p));
++	if (!p)
++		return -EINVAL;
++
++	if (p->string_len == 0)
++		return -EINVAL;
++
++	if (p->string_len > payload_size - sizeof(*p))
++		return -EINVAL;
++
++	path_string = (char *)(p + 1);
++
++	/*
++	 * require libc wrapper to place a valid C string.
++	 */
++	if (!memchr(s, '\0', p->string_len))
++		return -EINVAL;
++
++	d->path = s;
++
++	printk(KERN_INFO "[spawn] path: %s\n", d->path);
++	return 0;
++}
++
++/*
++ * Validate and parse SPAWN_ATTR_ARGS.
++ *
++ * Expected layout:
++ *
++ *   [struct spawn_attr]
++ *   [struct spawn_args_block]
++ *   [__u32 offsets[argc]]
++ *   [char string_table[]]
++ */
++static int spawn_parse_args(struct spawn_data *d,
++			    size_t payload_off,
++			    size_t payload_size)
++{
++	struct spawn_args_block *ab;
++	__u32 *offs;
++	char *strtab;
++	size_t offs_size;
++	size_t min_size;
++	u32 i;
++
++	if (payload_size < sizeof(*ab))
++		return -EINVAL;
++
++	ab = spawn_ptr(d, payload_off, sizeof(*ab));
++	if (!ab)
++		return -EINVAL;
++
++	if (ab->argc == 0 || ab->argc > SPAWN_MAX_ARGS)
++		return -EINVAL;
++
++	offs_size = sizeof(__u32) * ab->argc;
++	min_size = sizeof(*ab) + offs_size;
++
++	if (payload_size < min_size)
++		return -EINVAL;
++
++	if (ab->strtab_size == 0)
++		return -EINVAL;
++
++	if (ab->strtab_size > payload_size - min_size)
++		return -EINVAL;
++
++	offs = (void *)(ab + 1);
++	strtab = (char *)offs + offs_size;
++
++	d->argv = kcalloc(ab->argc + 1, sizeof(char *), GFP_KERNEL);
++	if (!d->argv)
++		return -ENOMEM;
++
++	for (i = 0; i < ab->argc; i++) {
++		char *s;
++
++		if (offs[i] >= ab->strtab_size)
++			return -EINVAL;
++
++		s = strtab + offs[i];
++
++		if (!memchr(s, '\0', ab->strtab_size - offs[i]))
++			return -EINVAL;
++
++		d->argv[i] = s;
++
++		printk(KERN_INFO "[spawn] argv[%u]: %s\n", i, s);
++	}
++
++	d->argv[ab->argc] = NULL;
++	return 0;
++}
++
++/*
++ * Validate and parse SPAWN_ATTR_ENVP.
++ *
++ * Expected layout:
++ *
++ *   [struct spawn_attr]
++ *   [struct spawn_env_block]
++ *   [__u32 offsets[count]]
++ *   [char string_table[]]
++ */
++static int spawn_parse_envp(struct spawn_data *d,
++			    size_t payload_off,
++			    size_t payload_size)
++{
++	struct spawn_env_block *eb;
++	__u32 *offs;
++	char *strtab;
++	size_t offs_size;
++	size_t min_size;
++	u64 i;
++
++	if (payload_size < sizeof(*eb))
++		return -EINVAL;
++
++	eb = spawn_ptr(d, payload_off, sizeof(*eb));
++	if (!eb)
++		return -EINVAL;
++
++	if (eb->count > SPAWN_MAX_ENVS)
++		return -E2BIG;
++
++	offs_size = sizeof(__u32) * eb->count;
++	min_size = sizeof(*eb) + offs_size;
++
++	if (payload_size < min_size)
++		return -EINVAL;
++
++	if (eb->strtab_size > payload_size - min_size)
++		return -EINVAL;
++
++	offs = (void *)(eb + 1);
++	strtab = (char *)offs + offs_size;
++
++	d->envp = kcalloc(eb->count + 1, sizeof(char *), GFP_KERNEL);
++	if (!d->envp)
++		return -ENOMEM;
++
++	for (i = 0; i < eb->count; i++) {
++		char *s;
++
++		if (offs[i] >= eb->strtab_size)
++			return -EINVAL;
++
++		s = strtab + offs[i];
++
++		if (!memchr(s, '\0', eb->strtab_size - offs[i]))
++			return -EINVAL;
++
++		d->envp[i] = s;
++
++		printk(KERN_INFO "[spawn] envp[%llu]: %s\n", i, s);
++	}
++
++	d->envp[eb->count] = NULL;
++	return 0;
++}
++
++/*
++ * Validate and remember SPAWN_ATTR_FD.
++ *
++ * Actual FD table construction is intentionally left as a stub.
++ */
++static int spawn_parse_fd(struct spawn_data *d,
++			  size_t payload_off,
++			  size_t payload_size)
++{
++	struct spawn_fd_block *fb;
++    size_t fd_block_size;
++
++	if (payload_size < sizeof(*fb))
++		return -EINVAL;
++
++	fb = spawn_ptr(d, payload_off, sizeof(*fb));
++	if (!fb)
++		return -EINVAL;
++
++	if (fb->size > payload_size - sizeof(*fb))
++		return -EINVAL;
++
++	d->fd_block = fb;
++	d->fd_block_size = (fd_block_size = fb->count * sizeof(struct spawn_fd_entry));
++
++	printk(KERN_INFO "[spawn] fd block: count=%llu size=%llu\n",
++	       fb->count, fd_block_size);
++
++	return 0;
++}
++
++/*
++ * Walk linked attribute chain inside copied spawn payload.
++ *
++ * Attribute chain starts immediately after struct spawn_args.
++ *
++ * Each attr describes payload until next_attr_offset or end of buffer.
++ */
++static int spawn_parse_attrs(struct spawn_data *d)
++{
++	size_t offset = sizeof(struct spawn_args);
++    __u32 parse_state = 0;
++	int ret;
++
++    if (offset >= d->spawn_payload_size) {
++        pr_debug(spwn_log("parse at %ld: payload size smaller than args header\n", offset));
 +        return -EINVAL;
++    }
 +
-+    if (strncpy_from_user(buf, user_str, sizeof(buf)) < 0)
-+        return -EFAULT;
++	while (offset != 0 ) {
++		struct spawn_attr *attr;
++		size_t attr_off = offset;
++		size_t next_off;
++		size_t attr_end;
++		size_t payload_off;
++		size_t payload_size;
 +
-+    buf[sizeof(buf) - 1] = '\0';
++		attr = spawn_ptr(d, attr_off, sizeof(*attr));
++		if (!attr) {
++            pr_debug(spwn_log("parse at %lu: reading exceeds payload size\n", attr_off));
++			return -EINVAL;
++        }
 +
-+    printk(KERN_INFO "[echo_string syscall]: %s\n", buf);
++		next_off = attr->next_attr_offset;
 +
-+    return 0;
++		if (next_off == 0) {
++			attr_end = d->spawn_payload_size;
++		} else {
++			if (next_off <= attr_off) {
++                pr_debug(spwn_log("parse at %lu: next attr offset (%ld) is smaller than current\n", attr_off, next_off));
++				return -EINVAL;
++            }
++
++			if (next_off > d->spawn_payload_size) {
++                pr_debug(spwn_log("parse at %lu: next attr offset (%ld) exceeds payload size\n", attr_off, next_off));
++				return -EINVAL;
++            }
++
++			attr_end = next_off;
++		}
++
++		if (attr_end < attr_off + sizeof(*attr)) {
++            pr_debug(spwn_log("parse at %lu: attr size is less than attr header\n", attr_off));
++			return -EINVAL;
++        }
++
++		payload_off = attr_off + sizeof(*attr);
++		payload_size = attr_end - payload_off;
++
++		switch (attr->type) {
++		case SPAWN_ATTR_PATH:
++			if (parse_state & SPAWN_PARSED_PATH) {
++                pr_debug(spwn_log("parse at %lu: double occurance of PATH attr\n", attr_off));
++				return -EINVAL;
++            }
++
++			ret = spawn_parse_path(d, payload_off, payload_size);
++            parse_state |= SPAWN_PARSED_PATH;
++			break;
++
++		case SPAWN_ATTR_ARGS:
++			if (parse_state & SPAWN_PARSED_ARGS) {
++                pr_debug(spwn_log("parse at %lu: double occurance of ARGS attr\n", attr_off));
++				return -EINVAL;
++            }
++
++			ret = spawn_parse_args(d, payload_off, payload_size);
++            parse_state |= SPAWN_PARSED_ARGS;
++			break;
++
++		case SPAWN_ATTR_ENVP:
++			if (parse_state & SPAWN_PARSED_ENVP) {
++                pr_debug(spwn_log("parse at %lu: double occurance of ENVP attr\n", attr_off));
++				return -EINVAL;
++            }
++
++			ret = spawn_parse_envp(d, payload_off, payload_size);
++            parse_state |= SPAWN_PARSED_ENVP;
++			break;
++
++		case SPAWN_ATTR_FD:
++			if (parse_state & SPAWN_PARSED_FD) {
++                pr_debug(spwn_log("parse at %lu: double occurance of FD attr\n", attr_off));
++				return -EINVAL;
++            }
++
++			ret = spawn_parse_fd(d, payload_off, payload_size);
++            parse_state |= SPAWN_PARSED_FD;
++			break;
++
++		default:
++            pr_debug(spwn_log("parse at %lu: unknown attr type=%u\n", attr_off, attr->type));
++			ret = -EINVAL;
++			break;
++		}
++
++		if (ret)
++			return ret;
++
++		offset = next_off;
++	}
++
++	/*
++	 * syscall user must provide executable path and argv.
++	 */
++	if (!d->path) {
++        pr_debug(spwn_log("no PATH attr provided\n"));
++		return -EINVAL;
++    }
++
++	if (!d->argv) {
++        pr_debug(spwn_log("no ARGV attr provided\n"));
++		return -EINVAL;
++    }
++
++	/*
++	 * envp may be absent. In that case pass empty envp.
++	 * This allocates only one NULL pointer.
++	 */
++	if (!d->envp) {
++		d->envp = kcalloc(1, sizeof(char *), GFP_KERNEL);
++		if (!d->envp)
++			return -ENOMEM;
++	}
++
++	return 0;
++}
++
++/*
++ * Copy full spawn payload from userspace into one kernel buffer.
++ *
++ * This is the only large copy.
++ * After this, all parsers operate on stable kernel memory.
++ */
++static struct spawn_data *spawn_copy_from_user(struct spawn_args __user *uargs)
++{
++	struct spawn_args hdr;
++	struct spawn_data *d;
++	int ret;
++
++	if (!uargs)
++		return ERR_PTR(-EINVAL);
++
++	if (copy_from_user(&hdr, uargs, sizeof(hdr)))
++		return ERR_PTR(-EFAULT);
++
++	if (hdr.version != SPAWN_ABI_VERSION)
++		return ERR_PTR(-EINVAL);
++
++	if (hdr.size < sizeof(struct spawn_args))
++		return ERR_PTR(-EINVAL);
++
++	if (hdr.size > SPAWN_MAX_SIZE)
++		return ERR_PTR(-EINVAL);
++
++	d = kzalloc(sizeof(*d), GFP_KERNEL);
++	if (!d) {
++		return ERR_PTR(-ENOMEM);
++    }
++
++	d->spawn_payload_size = hdr.size;
++	d->child_result = -EINPROGRESS;
++
++	d->spawn_payload = kmalloc(d->spawn_payload_size, GFP_KERNEL);
++	if (!d->spawn_payload) {
++		kfree(d);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	if (copy_from_user(d->spawn_payload, uargs, d->spawn_payload_size)) {
++		spawn_free_data(d);
++		return ERR_PTR(-EFAULT);
++	}
++
++	ret = spawn_parse_attrs(d);
++	if (ret) {
++		spawn_free_data(d);
++		return ERR_PTR(ret);
++	}
++
++	return d;
++}
++
++/*
++ * Apply custom FD table in child context.
++ *
++ * Stub for now.
++ * This is where your SPAWN_ATTR_FD interpreter will live.
++ */
++static int spawn_apply_fd_table(struct spawn_data *d)
++{
++	printk(KERN_INFO "[spawn] fd: custom fd setup stub\n");
++	return 0;
++}
++
++/*
++ * Child trampoline.
++ *
++ * Runs in kernel context before the new program is executed.
++ * Parent is blocked because spawn_build_process() uses CLONE_VFORK.
++ */
++static int spawn_child_main(void *arg)
++{
++	struct spawn_data *d = arg;
++	int ret;
++
++	printk(KERN_INFO "[spawn] child: started\n");
++
++	ret = spawn_apply_fd_table(d);
++	if (ret)
++		goto fail;
++
++	printk(KERN_INFO "[spawn] child: exec %s\n", d->path);
++
++	/*
++	 * If exec succeeds, it does not return in the normal way.
++	 * If it returns, it failed.
++	 */
++	d->child_result = 0;
++
++	ret = kernel_execve(d->path,
++			    (const char *const *)d->argv,
++			    (const char *const *)d->envp);
++
++	d->child_result = ret;
++
++	printk(KERN_ERR "[spawn] child: exec failed: %d\n", ret);
++
++fail:
++	if (ret)
++		d->child_result = ret;
++
++	do_exit(127 << 8);
++	return 0;
++}
++
++/*
++ * Create child task and block parent until child execs or exits.
++ */
++static long spawn_build_process(struct spawn_data *d)
++{
++	pid_t pid;
++	int result;
++
++	pid = kernel_thread(spawn_child_main, d, CLONE_VFORK | SIGCHLD);
++	if (pid < 0)
++		return pid;
++
++	result = d->child_result;
++
++	if (result < 0)
++		return result;
++
++	return pid;
++}
++
++/*
++ * Kernel implementation of spawn syscall.
++ */
++static long do_spawn(struct spawn_args __user *uargs)
++{
++	struct spawn_data *d;
++	long ret;
++
++	d = spawn_copy_from_user(uargs);
++	if (IS_ERR(d))
++		return PTR_ERR(d);
++
++	ret = spawn_build_process(d);
++
++	spawn_free_data(d);
++
++	return ret;
++}
++
++/*
++ * Syscall ABI entry.
++ */
++SYSCALL_DEFINE1(spawn, struct spawn_args __user *, uargs)
++{
++	return do_spawn(uargs);
 +}
