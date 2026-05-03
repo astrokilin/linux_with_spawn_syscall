@@ -26,7 +26,6 @@ BUSYBOX_TAG := 1_36_1
 
 JOBS := $(shell nproc)
 
-CC := $(MUSL_PREFIX)/bin/musl-gcc
 KERNEL_CC := gcc
 
 .PHONY: run run-debug clean kernel kernel-release kernel-debug
@@ -46,6 +45,7 @@ BUSYBOX := $(BUILD)/busybox
 
 MUSL := $(BUILD)/musl
 MUSL_PREFIX := $(BUILD)/toolchain
+CC := $(MUSL_PREFIX)/bin/musl-gcc
 
 APP := $(BUILD)/app
 
@@ -196,13 +196,16 @@ $(LINUX_OUT_DEBUG)/.config: $(LINUX)/.cloned
 		--enable DEBUG_KERNEL \
 		--enable DEBUG_FS \
 		--enable DYNAMIC_DEBUG \
-		--enable DEBUG_INFO
+		--enable DEBUG_INFO \
+		--enable KALLSYMS \
+		--enable KALLSYMS_ALL \
+		--enable FRAME_POINTER
 	cd $(LINUX) && make O=$(LINUX_OUT_DEBUG) olddefconfig
 
-$(KERNEL_IMG_RELEASE): $(SPAWN_SYSCALL_DST) $(LINUX_OUT_RELEASE)/.config $(LINUX)/.patched
+$(KERNEL_IMG_RELEASE): $(LINUX_OUT_RELEASE)/.config $(LINUX)/.patched
 	cd $(LINUX) && bear --append -- make O=$(LINUX_OUT_RELEASE) CC=$(KERNEL_CC) -j$(JOBS)
 
-$(KERNEL_IMG_DEBUG): $(SPAWN_SYSCALL_DST) $(LINUX_OUT_DEBUG)/.config $(LINUX)/.patched
+$(KERNEL_IMG_DEBUG): $(LINUX_OUT_DEBUG)/.config $(LINUX)/.patched
 	cd $(LINUX) && bear --append -- make O=$(LINUX_OUT_DEBUG) CC=$(KERNEL_CC) -j$(JOBS)
 
 $(LINUX_OUT_RELEASE)/.prepared: $(LINUX_OUT_RELEASE)/.config $(LINUX)/.patched

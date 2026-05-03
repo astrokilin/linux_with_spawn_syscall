@@ -56,7 +56,7 @@ int main(void)
 
     {
         const char path[] = "/hello_child";
-        struct spawn_path path_block = {
+        struct spawn_path_block path_block = {
             .string_len = sizeof(path),
         };
 

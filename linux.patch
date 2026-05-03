@@ -118,10 +118,10 @@ index 678598201..acf67c65f 100644
  obj-$(CONFIG_VHOST_TASK) += vhost_task.o
 diff --git a/kernel/sys_spawn.c b/kernel/sys_spawn.c
 new file mode 100644
-index 000000000..8a67c7a41
+index 000000000..8a9fafc01
 --- /dev/null
 +++ b/kernel/sys_spawn.c
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,568 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +#include <linux/syscalls.h>
@@ -132,8 +132,9 @@ index 000000000..8a67c7a41
 +#include <linux/sched/task.h>
 +#include <linux/signal.h>
 +#include <linux/string.h>
++#include <linux/binfmts.h>
 +
-+#include <uapi/spawn.h>
++#include <uapi/linux/spawn.h>
 +
 +#define SPAWN_PARSED_PATH   (1)
 +#define SPAWN_PARSED_ARGS   (1 << 1)
@@ -224,10 +225,10 @@ index 000000000..8a67c7a41
 +	/*
 +	 * require libc wrapper to place a valid C string.
 +	 */
-+	if (!memchr(s, '\0', p->string_len))
++	if (!memchr(path_string, '\0', p->string_len))
 +		return -EINVAL;
 +
-+	d->path = s;
++	d->path = path_string;
 +
 +	printk(KERN_INFO "[spawn] path: %s\n", d->path);
 +	return 0;
@@ -395,7 +396,7 @@ index 000000000..8a67c7a41
 +	d->fd_block = fb;
 +	d->fd_block_size = (fd_block_size = fb->count * sizeof(struct spawn_fd_entry));
 +
-+	printk(KERN_INFO "[spawn] fd block: count=%llu size=%llu\n",
++	printk(KERN_INFO "[spawn] fd block: count=%llu size=%lu\n",
 +	       fb->count, fd_block_size);
 +
 +	return 0;
@@ -415,7 +416,7 @@ index 000000000..8a67c7a41
 +	int ret;
 +
 +    if (offset >= d->spawn_payload_size) {
-+        pr_debug(spwn_log("parse at %ld: payload size smaller than args header\n", offset));
++        pr_debug(spwn_log("parse at %ld: payload size smaller than args header\n"), offset);
 +        return -EINVAL;
 +    }
 +
@@ -429,7 +430,7 @@ index 000000000..8a67c7a41
 +
 +		attr = spawn_ptr(d, attr_off, sizeof(*attr));
 +		if (!attr) {
-+            pr_debug(spwn_log("parse at %lu: reading exceeds payload size\n", attr_off));
++            pr_debug(spwn_log("parse at %lu: reading exceeds payload size\n"), attr_off);
 +			return -EINVAL;
 +        }
 +
@@ -439,12 +440,12 @@ index 000000000..8a67c7a41
 +			attr_end = d->spawn_payload_size;
 +		} else {
 +			if (next_off <= attr_off) {
-+                pr_debug(spwn_log("parse at %lu: next attr offset (%ld) is smaller than current\n", attr_off, next_off));
++                pr_debug(spwn_log("parse at %lu: next attr offset (%ld) is smaller than current\n"), attr_off, next_off);
 +				return -EINVAL;
 +            }
 +
 +			if (next_off > d->spawn_payload_size) {
-+                pr_debug(spwn_log("parse at %lu: next attr offset (%ld) exceeds payload size\n", attr_off, next_off));
++                pr_debug(spwn_log("parse at %lu: next attr offset (%ld) exceeds payload size\n"), attr_off, next_off);
 +				return -EINVAL;
 +            }
 +
@@ -452,7 +453,7 @@ index 000000000..8a67c7a41
 +		}
 +
 +		if (attr_end < attr_off + sizeof(*attr)) {
-+            pr_debug(spwn_log("parse at %lu: attr size is less than attr header\n", attr_off));
++            pr_debug(spwn_log("parse at %lu: attr size is less than attr header\n"), attr_off);
 +			return -EINVAL;
 +        }
 +
@@ -462,7 +463,7 @@ index 000000000..8a67c7a41
 +		switch (attr->type) {
 +		case SPAWN_ATTR_PATH:
 +			if (parse_state & SPAWN_PARSED_PATH) {
-+                pr_debug(spwn_log("parse at %lu: double occurance of PATH attr\n", attr_off));
++                pr_debug(spwn_log("parse at %lu: double occurance of PATH attr\n"), attr_off);
 +				return -EINVAL;
 +            }
 +
@@ -472,7 +473,7 @@ index 000000000..8a67c7a41
 +
 +		case SPAWN_ATTR_ARGS:
 +			if (parse_state & SPAWN_PARSED_ARGS) {
-+                pr_debug(spwn_log("parse at %lu: double occurance of ARGS attr\n", attr_off));
++                pr_debug(spwn_log("parse at %lu: double occurance of ARGS attr\n"), attr_off);
 +				return -EINVAL;
 +            }
 +
@@ -482,7 +483,7 @@ index 000000000..8a67c7a41
 +
 +		case SPAWN_ATTR_ENVP:
 +			if (parse_state & SPAWN_PARSED_ENVP) {
-+                pr_debug(spwn_log("parse at %lu: double occurance of ENVP attr\n", attr_off));
++                pr_debug(spwn_log("parse at %lu: double occurance of ENVP attr\n"), attr_off);
 +				return -EINVAL;
 +            }
 +
@@ -492,7 +493,7 @@ index 000000000..8a67c7a41
 +
 +		case SPAWN_ATTR_FD:
 +			if (parse_state & SPAWN_PARSED_FD) {
-+                pr_debug(spwn_log("parse at %lu: double occurance of FD attr\n", attr_off));
++                pr_debug(spwn_log("parse at %lu: double occurance of FD attr\n"), attr_off);
 +				return -EINVAL;
 +            }
 +
@@ -501,7 +502,7 @@ index 000000000..8a67c7a41
 +			break;
 +
 +		default:
-+            pr_debug(spwn_log("parse at %lu: unknown attr type=%u\n", attr_off, attr->type));
++            pr_debug(spwn_log("parse at %lu: unknown attr type=%u\n"), attr_off, attr->type);
 +			ret = -EINVAL;
 +			break;
 +		}
@@ -538,12 +539,6 @@ index 000000000..8a67c7a41
 +	return 0;
 +}
 +
-+/*
-+ * Copy full spawn payload from userspace into one kernel buffer.
-+ *
-+ * This is the only large copy.
-+ * After this, all parsers operate on stable kernel memory.
-+ */
 +static struct spawn_data *spawn_copy_from_user(struct spawn_args __user *uargs)
 +{
 +	struct spawn_args hdr;
@@ -585,6 +580,9 @@ index 000000000..8a67c7a41
 +	}
 +
 +	ret = spawn_parse_attrs(d);
++
++    pr_debug(spwn_log("argparse done\n"));
++
 +	if (ret) {
 +		spawn_free_data(d);
 +		return ERR_PTR(ret);
@@ -616,33 +614,33 @@ index 000000000..8a67c7a41
 +	struct spawn_data *d = arg;
 +	int ret;
 +
-+	printk(KERN_INFO "[spawn] child: started\n");
++	pr_info("[spawn] child: started\n");
 +
 +	ret = spawn_apply_fd_table(d);
-+	if (ret)
-+		goto fail;
++	if (ret) {
++		d->child_result = ret;
++		pr_err("[spawn] child: fd setup failed: %d\n", ret);
++		do_exit(127 << 8);
++	}
 +
-+	printk(KERN_INFO "[spawn] child: exec %s\n", d->path);
-+
-+	/*
-+	 * If exec succeeds, it does not return in the normal way.
-+	 * If it returns, it failed.
-+	 */
-+	d->child_result = 0;
++	pr_info("[spawn] child: exec %s\n", d->path);
 +
 +	ret = kernel_execve(d->path,
 +			    (const char *const *)d->argv,
 +			    (const char *const *)d->envp);
 +
-+	d->child_result = ret;
-+
-+	printk(KERN_ERR "[spawn] child: exec failed: %d\n", ret);
-+
-+fail:
-+	if (ret)
++	if (ret < 0) {
 +		d->child_result = ret;
++		pr_err("[spawn] child: exec failed: %d\n", ret);
++		do_exit(127 << 8);
++	}
 +
-+	do_exit(127 << 8);
++	/*
++	 * Success.
++	 */
++	d->child_result = 0;
++	pr_info("[spawn] child: exec prepared successfully\n");
++
 +	return 0;
 +}
 +
@@ -654,18 +652,18 @@ index 000000000..8a67c7a41
 +	pid_t pid;
 +	int result;
 +
-+	pid = kernel_thread(spawn_child_main, d, CLONE_VFORK | SIGCHLD);
++	printk(KERN_ERR "[spawn] creating user mode thread\n");
++
++    pid = user_mode_thread(spawn_child_main, d, CLONE_VFORK | SIGCHLD);
 +	if (pid < 0)
 +		return pid;
 +
 +	result = d->child_result;
-+
 +	if (result < 0)
 +		return result;
 +
 +	return pid;
 +}
-+
 +/*
 + * Kernel implementation of spawn syscall.
 + */
