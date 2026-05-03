@@ -6,6 +6,7 @@ SHELL := /bin/bash
 
 SIMPLE_INIT := $(CURDIR)/my_init.sh
 TEST_BINARY_SRC := $(CURDIR)/binary_to_test_my_syscall.c
+TEST_CHILD_SRC := $(CURDIR)/binary_to_be_launched.c
 KERNEL_PATCH := $(CURDIR)/linux.patch
 
 # ==========================================================
@@ -28,7 +29,7 @@ JOBS := $(shell nproc)
 CC := $(MUSL_PREFIX)/bin/musl-gcc
 KERNEL_CC := gcc
 
-.PHONY: run clean
+.PHONY: run run-debug clean kernel kernel-release kernel-debug
 
 # ==========================================================
 #                        build paths
@@ -37,20 +38,30 @@ KERNEL_CC := gcc
 BUILD := $(CURDIR)/build
 
 LINUX := $(BUILD)/linux
-LINUX_OUT := $(BUILD)/linux-out
-BUSYBOX := $(BUILD)/busybox
-MUSL := $(BUILD)/musl
-APP := $(BUILD)/app
+LINUX_OUT_RELEASE := $(BUILD)/linux-out
+LINUX_OUT_DEBUG   := $(BUILD)/linux-out-debug
+LINUX_OUT := $(LINUX_OUT_RELEASE)
 
+BUSYBOX := $(BUILD)/busybox
+
+MUSL := $(BUILD)/musl
 MUSL_PREFIX := $(BUILD)/toolchain
+
+APP := $(BUILD)/app
 
 INITRAMFS_DIR := $(BUILD)/initramfs
 INITRAMFS_IMG := $(BUILD)/initramfs.cpio.gz
 
-KERNEL_IMG := $(LINUX_OUT)/arch/x86/boot/bzImage
-KERNEL_HEADERS := $(LINUX_OUT)/headers
+KERNEL_IMG_RELEASE := $(LINUX_OUT_RELEASE)/arch/x86/boot/bzImage
+KERNEL_IMG_DEBUG   := $(LINUX_OUT_DEBUG)/arch/x86/boot/bzImage
+
+KERNEL_IMG := $(KERNEL_IMG_RELEASE)
+# Headers are installed from release config.
+# This is fine, because UAPI/syscall numbers come from the same patched source tree.
+KERNEL_HEADERS := $(LINUX_OUT_RELEASE)/headers
 
 TEST_BINARY := $(APP)/mytest
+TEST_CHILD := $(APP)/hello_child
 
 # ==========================================================
 #             rebuild kernel when patch changes
@@ -132,16 +143,26 @@ $(BUSYBOX)/.built: $(BUILD)/musl/.built $(KERNEL_HEADERS)/.done $(BUSYBOX)/.conf
 	touch $@
 
 # ==========================================================
-#                    Syscall test binary
+#                 Syscall testing binaries                 
 # ==========================================================
 
 $(TEST_BINARY): $(BUILD)/musl/.built $(TEST_BINARY_SRC)
-	mkdir -p $(dir $(TEST_BINARY))
-	$(CC) -static $(TEST_BINARY_SRC) -o $@
+	mkdir -p $(dir $@)
+	$(CC) -static $(TEST_BINARY_SRC) -I$(KERNEL_HEADERS)/include -o $@
+
+$(TEST_CHILD): $(BUILD)/musl/.built $(TEST_CHILD_SRC)
+	mkdir -p $(dir $@)
+	$(CC) -static $(TEST_CHILD_SRC) -I$(KERNEL_HEADERS)/include -o $@
 
 # ==========================================================
 #                       Linux Kernel
 # ==========================================================
+
+kernel: kernel-release
+
+kernel-release: $(KERNEL_IMG_RELEASE)
+
+kernel-debug: $(KERNEL_IMG_DEBUG)
 
 $(LINUX)/.cloned:
 	test -d $(LINUX) || git clone --depth 1 --branch $(KERNEL_TAG) $(KERNEL_SRC) $(LINUX)
@@ -149,32 +170,50 @@ $(LINUX)/.cloned:
 	mkdir -p $(dir $@)
 	touch $@
 
-$(LINUX_OUT)/.config: $(LINUX)/.cloned
-	mkdir -p $(LINUX_OUT)
-	cd $(LINUX) && make O=$(LINUX_OUT) defconfig
-
-$(LINUX_OUT)/.patched: $(LINUX)/.cloned
-	mkdir -p $(LINUX_OUT)
+$(LINUX)/.patched: $(LINUX)/.cloned $(PATCH_STAMP)
 	cd $(LINUX) && \
 		git fetch --all && \
 		(git show-ref --verify --quiet refs/heads/$(SPAWN_KERNEL_BRANCH) || \
 		(git checkout $(KERNEL_TAG) && \
 		git checkout -b $(SPAWN_KERNEL_BRANCH) && \
-		git apply --3way $(CURDIR)/linux.patch))
+		git apply --3way $(KERNEL_PATCH)))
 	touch $@
 
-$(KERNEL_IMG): $(SPAWN_SYSCALL_DST) $(LINUX_OUT)/.config $(LINUX_OUT)/.patched
-	cd $(LINUX) && bear --append -- make O=$(LINUX_OUT) CC=$(KERNEL_CC) -j$(JOBS)
+$(LINUX_OUT_RELEASE)/.config: $(LINUX)/.cloned
+	mkdir -p $(LINUX_OUT_RELEASE)
+	cd $(LINUX) && make O=$(LINUX_OUT_RELEASE) defconfig
+	cd $(LINUX_OUT_RELEASE) && $(LINUX)/scripts/config \
+		--disable DEBUG_KERNEL \
+		--disable DEBUG_INFO \
+		--disable DYNAMIC_DEBUG
+	cd $(LINUX) && make O=$(LINUX_OUT_RELEASE) olddefconfig
 
-$(LINUX_OUT)/.prepared: $(LINUX_OUT)/.config $(LINUX_OUT)/.patched
-	cd $(LINUX) && make O=$(LINUX_OUT) prepare scripts
+$(LINUX_OUT_DEBUG)/.config: $(LINUX)/.cloned
+	mkdir -p $(LINUX_OUT_DEBUG)
+	cd $(LINUX) && make O=$(LINUX_OUT_DEBUG) defconfig
+	cd $(LINUX_OUT_DEBUG) && $(LINUX)/scripts/config \
+		--enable PRINTK \
+		--enable DEBUG_KERNEL \
+		--enable DEBUG_FS \
+		--enable DYNAMIC_DEBUG \
+		--enable DEBUG_INFO
+	cd $(LINUX) && make O=$(LINUX_OUT_DEBUG) olddefconfig
+
+$(KERNEL_IMG_RELEASE): $(SPAWN_SYSCALL_DST) $(LINUX_OUT_RELEASE)/.config $(LINUX)/.patched
+	cd $(LINUX) && bear --append -- make O=$(LINUX_OUT_RELEASE) CC=$(KERNEL_CC) -j$(JOBS)
+
+$(KERNEL_IMG_DEBUG): $(SPAWN_SYSCALL_DST) $(LINUX_OUT_DEBUG)/.config $(LINUX)/.patched
+	cd $(LINUX) && bear --append -- make O=$(LINUX_OUT_DEBUG) CC=$(KERNEL_CC) -j$(JOBS)
+
+$(LINUX_OUT_RELEASE)/.prepared: $(LINUX_OUT_RELEASE)/.config $(LINUX)/.patched
+	cd $(LINUX) && make O=$(LINUX_OUT_RELEASE) prepare scripts
 	mkdir -p $(dir $@)
 	touch $@
 
-$(KERNEL_HEADERS)/.done: $(LINUX_OUT)/.prepared
+$(KERNEL_HEADERS)/.done: $(LINUX_OUT_RELEASE)/.prepared
 	mkdir -p $(KERNEL_HEADERS)
 	cd $(LINUX) && \
-		make O=$(LINUX_OUT) headers_install \
+		make O=$(LINUX_OUT_RELEASE) headers_install \
 		INSTALL_HDR_PATH=$(KERNEL_HEADERS)
 	touch $@
 
@@ -182,10 +221,11 @@ $(KERNEL_HEADERS)/.done: $(LINUX_OUT)/.prepared
 #                         INITRAMFS
 # ==========================================================
 
-$(INITRAMFS_IMG): $(BUSYBOX)/.built $(TEST_BINARY) $(SIMPLE_INIT)
+$(INITRAMFS_IMG): $(BUSYBOX)/.built $(TEST_BINARY) $(TEST_CHILD) $(SIMPLE_INIT)
 	mkdir -p $(INITRAMFS_DIR)/{bin,proc,sys,dev,sbin,usr/bin,usr/sbin}
 	cd $(BUSYBOX) && make CONFIG_PREFIX=$(INITRAMFS_DIR) install
 	cp $(TEST_BINARY) $(INITRAMFS_DIR)/
+	cp $(TEST_CHILD) $(INITRAMFS_DIR)/
 	cp $(SIMPLE_INIT) $(INITRAMFS_DIR)/init
 	chmod +x $(INITRAMFS_DIR)/init
 	cd $(INITRAMFS_DIR) && \
@@ -195,9 +235,16 @@ $(INITRAMFS_IMG): $(BUSYBOX)/.built $(TEST_BINARY) $(SIMPLE_INIT)
 #                        Run in QEMU
 # ==========================================================
 
-run: $(KERNEL_IMG) $(INITRAMFS_IMG)
+run: $(KERNEL_IMG_RELEASE) $(INITRAMFS_IMG)
 	qemu-system-x86_64 \
-		-kernel $(KERNEL_IMG) \
+		-kernel $(KERNEL_IMG_RELEASE) \
+		-initrd $(INITRAMFS_IMG) \
+		-append "console=ttyS0" \
+		-nographic
+
+run-debug: $(KERNEL_IMG_DEBUG) $(INITRAMFS_IMG)
+	qemu-system-x86_64 \
+		-kernel $(KERNEL_IMG_DEBUG) \
 		-initrd $(INITRAMFS_IMG) \
 		-append "console=ttyS0" \
 		-nographic
