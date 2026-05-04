@@ -10,6 +10,62 @@ index 524155d65..4363fd43e 100644
  #
  # Due to a historical design error, certain syscalls are numbered differently
  # in x32 as compared to native x86_64.  These syscalls have numbers 512-547.
+diff --git a/fs/file.c b/fs/file.c
+index 384c83ce7..b00ed7b74 100644
+--- a/fs/file.c
++++ b/fs/file.c
+@@ -471,6 +471,39 @@ struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_ho
+ 	return newf;
+ }
+ 
++/*
++ * Actualy just dup_fd without copying the passed in instance
++ */
++struct files_struct *alloc_empty_files_struct(void)
++{
++	struct files_struct *newf;
++	struct fdtable *new_fdt;
++
++	newf = kmem_cache_zalloc(files_cachep, GFP_KERNEL);
++	if (!newf)
++		return ERR_PTR(-ENOMEM);
++
++	atomic_set(&newf->count, 1);
++
++	spin_lock_init(&newf->file_lock);
++	init_waitqueue_head(&newf->resize_wait);
++
++	newf->resize_in_progress = false;
++	newf->next_fd = 0;
++
++	new_fdt = &newf->fdtab;
++
++	new_fdt->max_fds = NR_OPEN_DEFAULT;
++	new_fdt->fd = &newf->fd_array[0];
++	new_fdt->close_on_exec = newf->close_on_exec_init;
++	new_fdt->open_fds = newf->open_fds_init;
++	new_fdt->full_fds_bits = newf->full_fds_bits_init;
++
++	rcu_assign_pointer(newf->fdt, new_fdt);
++
++	return newf;
++}
++
+ static struct fdtable *close_files(struct files_struct * files)
+ {
+ 	/*
+diff --git a/include/linux/fdtable.h b/include/linux/fdtable.h
+index c45306a9f..939324553 100644
+--- a/include/linux/fdtable.h
++++ b/include/linux/fdtable.h
+@@ -105,6 +105,7 @@ struct fd_range {
+ 	unsigned int from, to;
+ };
+ struct files_struct *dup_fd(struct files_struct *, struct fd_range *) __latent_entropy;
++struct files_struct *alloc_empty_files_struct(void);
+ void do_close_on_exec(struct files_struct *);
+ int iterate_fd(struct files_struct *, unsigned,
+ 		int (*)(const void *, struct file *, unsigned),
 diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
 index 02bd6ddb6..725fc831a 100644
 --- a/include/linux/syscalls.h
@@ -118,10 +174,10 @@ index 678598201..acf67c65f 100644
  obj-$(CONFIG_VHOST_TASK) += vhost_task.o
 diff --git a/kernel/sys_spawn.c b/kernel/sys_spawn.c
 new file mode 100644
-index 000000000..8a9fafc01
+index 000000000..0e1edba8f
 --- /dev/null
 +++ b/kernel/sys_spawn.c
-@@ -0,0 +1,568 @@
+@@ -0,0 +1,690 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +#include <linux/syscalls.h>
@@ -133,6 +189,8 @@ index 000000000..8a9fafc01
 +#include <linux/signal.h>
 +#include <linux/string.h>
 +#include <linux/binfmts.h>
++#include <linux/completion.h>
++#include <linux/fdtable.h>
 +
 +#include <uapi/linux/spawn.h>
 +
@@ -162,6 +220,8 @@ index 000000000..8a9fafc01
 +	size_t fd_block_size;
 +
 +	int child_result;
++
++    struct completion child_ready;
 +};
 +
 +/*
@@ -230,7 +290,7 @@ index 000000000..8a9fafc01
 +
 +	d->path = path_string;
 +
-+	printk(KERN_INFO "[spawn] path: %s\n", d->path);
++	pr_debug(spwn_log("path: %s\n"), d->path);
 +	return 0;
 +}
 +
@@ -297,7 +357,7 @@ index 000000000..8a9fafc01
 +
 +		d->argv[i] = s;
 +
-+		printk(KERN_INFO "[spawn] argv[%u]: %s\n", i, s);
++		pr_debug(spwn_log("argv[%u]: %s\n"), i, s);
 +	}
 +
 +	d->argv[ab->argc] = NULL;
@@ -364,7 +424,7 @@ index 000000000..8a9fafc01
 +
 +		d->envp[i] = s;
 +
-+		printk(KERN_INFO "[spawn] envp[%llu]: %s\n", i, s);
++		pr_debug(spwn_log("envp[%llu]: %s\n"), i, s);
 +	}
 +
 +	d->envp[eb->count] = NULL;
@@ -373,8 +433,6 @@ index 000000000..8a9fafc01
 +
 +/*
 + * Validate and remember SPAWN_ATTR_FD.
-+ *
-+ * Actual FD table construction is intentionally left as a stub.
 + */
 +static int spawn_parse_fd(struct spawn_data *d,
 +			  size_t payload_off,
@@ -393,11 +451,13 @@ index 000000000..8a9fafc01
 +	if (fb->size > payload_size - sizeof(*fb))
 +		return -EINVAL;
 +
-+	d->fd_block = fb;
-+	d->fd_block_size = (fd_block_size = fb->count * sizeof(struct spawn_fd_entry));
++    fd_block_size = fb->count * sizeof(struct spawn_fd_entry);
 +
-+	printk(KERN_INFO "[spawn] fd block: count=%llu size=%lu\n",
-+	       fb->count, fd_block_size);
++    if (fd_block_size > payload_size - sizeof(*fb))
++		return -EINVAL;
++
++	d->fd_block = fb;
++	d->fd_block_size = fd_block_size;
 +
 +	return 0;
 +}
@@ -503,8 +563,7 @@ index 000000000..8a9fafc01
 +
 +		default:
 +            pr_debug(spwn_log("parse at %lu: unknown attr type=%u\n"), attr_off, attr->type);
-+			ret = -EINVAL;
-+			break;
++			return -EINVAL;
 +		}
 +
 +		if (ret)
@@ -536,6 +595,7 @@ index 000000000..8a9fafc01
 +			return -ENOMEM;
 +	}
 +
++    pr_debug(spwn_log("no ARGV attr provided\n"));
 +	return 0;
 +}
 +
@@ -581,8 +641,6 @@ index 000000000..8a9fafc01
 +
 +	ret = spawn_parse_attrs(d);
 +
-+    pr_debug(spwn_log("argparse done\n"));
-+
 +	if (ret) {
 +		spawn_free_data(d);
 +		return ERR_PTR(ret);
@@ -591,39 +649,154 @@ index 000000000..8a9fafc01
 +	return d;
 +}
 +
++static inline struct files_struct *spawn_swap_current_files(struct files_struct *new_files)
++{
++	struct task_struct *tsk = current;
++	struct files_struct *old_files;
++
++	task_lock(tsk);
++	old_files = tsk->files;
++	tsk->files = new_files;
++	task_unlock(tsk);
++
++	return old_files;
++}
++
++static int spawn_apply_fd_entries(struct spawn_data *d,
++				  struct files_struct *old_files)
++{
++	struct spawn_fd_block *fb = d->fd_block;
++	struct spawn_fd_entry *entries;
++	char *path_strings;
++	size_t entries_size = d->fd_block_size;
++	size_t path_strings_size;
++    u64 i;
++
++	if (!fb)
++		return 0;
++
++	entries = (struct spawn_fd_entry *)(fb + 1);
++	path_strings = (char *)entries + entries_size;
++	path_strings_size = fb->size - entries_size;
++
++	pr_debug(spwn_log("fd: applying %llu entries\n"), fb->count);
++
++	for (i = 0; i < fb->count; i++) {
++	    struct spawn_fd_entry *e = &entries[i];
++
++		if (e->dst_fd < 0)
++			return -EBADF;
++
++		switch (e->entry_type) {
++		case SPAWN_FD_INHERIT:
++			/*
++			 * TODO:
++			 *   Take file from old_files at e->src_fd
++			 *   and install it into current->files at e->dst_fd.
++			 *
++			 * Intended semantics:
++			 *   new_table[e->dst_fd] = old_table[e->src_fd]
++			 */
++			pr_debug(spwn_log("fd[%llu]: INHERIT src=%d -> dst=%d\n"),
++				 i, e->src_fd, e->dst_fd);
++			break;
++
++		case SPAWN_FD_DUP:
++			/*
++			 * TODO:
++			 *   Duplicate already-created fd from current->files
++			 *   or duplicate source from old_files, depending on
++			 *   final semantics.
++			 *
++			 * Current placeholder treats src_fd as source fd.
++			 */
++			pr_debug(spwn_log("fd[%llu]: DUP src=%d -> dst=%d\n"),
++				i, e->src_fd, e->dst_fd);
++			break;
++
++		case SPAWN_FD_OPEN:
++			/*
++			 * path_off is relative to path_strings.
++			 */
++			if (e->path_off >= path_strings_size)
++				return -EINVAL;
++
++			if (!memchr(path_strings + e->path_off, '\0',
++				    path_strings_size - e->path_off))
++				return -EINVAL;
++
++			pr_debug("[spawn] fd[%llu]: OPEN path=\"%s\" -> dst=%d\n",
++				i, path_strings + e->path_off, e->dst_fd);
++			break;
++
++		default:
++			pr_debug("[spawn] fd[%llu]: invalid type=%u\n", i, e->entry_type);
++			return -EINVAL;
++		}
++	}
++
++	return 0;
++}
++
 +/*
 + * Apply custom FD table in child context.
-+ *
-+ * Stub for now.
-+ * This is where your SPAWN_ATTR_FD interpreter will live.
 + */
 +static int spawn_apply_fd_table(struct spawn_data *d)
 +{
-+	printk(KERN_INFO "[spawn] fd: custom fd setup stub\n");
++	struct files_struct *old_files;
++	struct files_struct *new_files;
++	int ret = 0;
++
++	if (!d->fd_block)
++		return 0;
++
++	new_files = alloc_empty_files_struct();
++	if (IS_ERR(new_files))
++		return PTR_ERR(new_files);
++
++	old_files = spawn_swap_current_files(new_files);
++
++	ret = spawn_apply_fd_entries(d, old_files);
++	if (ret) {
++		/*
++		 * On failure, restore original fd table so child exits with
++		 * a valid files_struct. Then drop the failed new table.
++		 */
++		struct files_struct *failed_new;
++
++		failed_new = spawn_swap_current_files(old_files);
++		put_files_struct(failed_new);
++		return ret;
++	}
++
++	/*
++	 * Success: current->files is the newly built table.
++	 * Drop the old cloned table.
++	 */
++	put_files_struct(old_files);
++
 +	return 0;
 +}
 +
 +/*
 + * Child trampoline.
-+ *
 + * Runs in kernel context before the new program is executed.
-+ * Parent is blocked because spawn_build_process() uses CLONE_VFORK.
 + */
 +static int spawn_child_main(void *arg)
 +{
 +	struct spawn_data *d = arg;
 +	int ret;
 +
-+	pr_info("[spawn] child: started\n");
++	pr_debug(spwn_log("child: started\n"));
 +
 +	ret = spawn_apply_fd_table(d);
 +	if (ret) {
 +		d->child_result = ret;
-+		pr_err("[spawn] child: fd setup failed: %d\n", ret);
++		pr_debug(spwn_log("child: fd setup failed: %d\n"), ret);
 +		do_exit(127 << 8);
 +	}
 +
-+	pr_info("[spawn] child: exec %s\n", d->path);
++	pr_debug(spwn_log("child: exec %s\n"), d->path);
 +
 +	ret = kernel_execve(d->path,
 +			    (const char *const *)d->argv,
@@ -631,16 +804,17 @@ index 000000000..8a9fafc01
 +
 +	if (ret < 0) {
 +		d->child_result = ret;
-+		pr_err("[spawn] child: exec failed: %d\n", ret);
++		pr_debug(spwn_log("child: exec failed: %d\n"), ret);
 +		do_exit(127 << 8);
 +	}
 +
 +	/*
-+	 * Success.
++	 * Success
 +	 */
 +	d->child_result = 0;
-+	pr_info("[spawn] child: exec prepared successfully\n");
++    complete(&d->child_ready);
 +
++	pr_debug(spwn_log("child: exec prepared successfully\n"));
 +	return 0;
 +}
 +
@@ -652,11 +826,15 @@ index 000000000..8a9fafc01
 +	pid_t pid;
 +	int result;
 +
-+	printk(KERN_ERR "[spawn] creating user mode thread\n");
++	pr_debug(spwn_log("creating user mode thread\n"));
 +
-+    pid = user_mode_thread(spawn_child_main, d, CLONE_VFORK | SIGCHLD);
++    init_completion(&d->child_ready);
++
++    pid = user_mode_thread(spawn_child_main, d, SIGCHLD);
 +	if (pid < 0)
 +		return pid;
++
++    wait_for_completion(&d->child_ready);
 +
 +	result = d->child_result;
 +	if (result < 0)

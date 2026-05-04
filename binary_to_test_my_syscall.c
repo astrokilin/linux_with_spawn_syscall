@@ -28,9 +28,11 @@ int main(void)
     struct spawn_attr *path_attr;
     struct spawn_attr *args_attr;
     struct spawn_attr *envp_attr;
+    struct spawn_attr *fd_attr;
 
     size_t args_attr_off;
     size_t envp_attr_off;
+    size_t fd_attr_off;
 
     long ret;
 
@@ -137,9 +139,35 @@ int main(void)
     }
 
     /*
-     * Last attribute terminates the chain.
+     * FD:
+     * Inherit 0 as 0
+     *
+     * [spawn_attr][spawn_fd_block][spawn_fd_entry][empty string table]
      */
-    envp_attr->next_attr_offset = 0;
+    off = ALIGN8(off);
+    fd_attr_off = off;
+    args_attr->next_attr_offset = fd_attr_off;
+
+    fd_attr = (struct spawn_attr *)(payload + off);
+    fd_attr->type = SPAWN_ATTR_FD;
+    fd_attr->next_attr_offset = 0;
+    off += sizeof(*fd_attr);
+
+    {
+        struct spawn_fd_entry fd_entry = {
+            .dst_fd = 0,
+            .entry_type = SPAWN_FD_INHERIT,
+            .src_fd = 0,
+        };
+
+        struct spawn_fd_block fd_block = {
+            .count = 1,
+            .size = sizeof(struct spawn_fd_entry),
+        };
+
+        append_bytes(payload, &off, &fd_block, sizeof(fd_block));
+        append_bytes(payload, &off, &fd_entry, sizeof(fd_entry));
+    }
 
     /*
      * Final payload size.

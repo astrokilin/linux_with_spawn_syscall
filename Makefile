@@ -77,12 +77,20 @@ $(PATCH_STAMP): $(KERNEL_PATCH)
 #                 Musl (libc and toolchain)
 # ==========================================================
 
-$(BUILD)/musl/.built: $(KERNEL_HEADERS)/.done
+$(MUSL)/.cloned:
 	test -d $(MUSL) || git clone --depth 1 --branch $(MUSL_TAG) $(MUSL_SRC) $(MUSL)
 	cd $(MUSL) && git checkout $(MUSL_TAG)
+	mkdir -p $(dir $@)
+	touch $@
+
+$(MUSL)/.configured: $(MUSL)/.cloned $(KERNEL_HEADERS)/.done
 	cd $(MUSL) && ./configure \
 		--prefix=$(MUSL_PREFIX) \
 		--sysincludedir=$(KERNEL_HEADERS)/include
+	mkdir -p $(dir $@)
+	touch $@
+	
+$(MUSL)/.built: $(MUSL)/.configured
 	cd $(MUSL) && make -j$(JOBS)
 	cd $(MUSL) && make install
 	mkdir -p $(dir $@)
@@ -172,7 +180,6 @@ $(LINUX)/.cloned:
 
 $(LINUX)/.patched: $(LINUX)/.cloned $(PATCH_STAMP)
 	cd $(LINUX) && \
-		git fetch --all && \
 		(git show-ref --verify --quiet refs/heads/$(SPAWN_KERNEL_BRANCH) || \
 		(git checkout $(KERNEL_TAG) && \
 		git checkout -b $(SPAWN_KERNEL_BRANCH) && \
