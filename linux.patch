@@ -79,10 +79,10 @@ index 02bd6ddb6..725fc831a 100644
  #endif
 diff --git a/include/uapi/linux/spawn.h b/include/uapi/linux/spawn.h
 new file mode 100644
-index 000000000..e28eb7f51
+index 000000000..c18bde2c5
 --- /dev/null
 +++ b/include/uapi/linux/spawn.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,78 @@
 +#ifndef _UAPI_LINUX_SPAWN_H
 +#define _UAPI_LINUX_SPAWN_H
 +
@@ -150,6 +150,9 @@ index 000000000..e28eb7f51
 +        #define SPAWN_FD_INHERIT 0
 +        #define SPAWN_FD_DUP     1
 +        #define SPAWN_FD_OPEN    2
++    /* for SPAWN_FD_OPEN */
++    __u32 open_flags;
++    __u32 mode;
 +
 +    union {
 +        __s32 src_fd;
@@ -174,10 +177,10 @@ index 678598201..acf67c65f 100644
  obj-$(CONFIG_VHOST_TASK) += vhost_task.o
 diff --git a/kernel/sys_spawn.c b/kernel/sys_spawn.c
 new file mode 100644
-index 000000000..0e1edba8f
+index 000000000..ce13865ea
 --- /dev/null
 +++ b/kernel/sys_spawn.c
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,1014 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +#include <linux/syscalls.h>
@@ -191,6 +194,12 @@ index 000000000..0e1edba8f
 +#include <linux/binfmts.h>
 +#include <linux/completion.h>
 +#include <linux/fdtable.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/cred.h>
++#include <linux/uidgid.h>
++#include <linux/resource.h>
++#include <linux/bitmap.h>
 +
 +#include <uapi/linux/spawn.h>
 +
@@ -202,6 +211,8 @@ index 000000000..0e1edba8f
 +#define SPAWN_MAX_SIZE  (1UL << 20)
 +#define SPAWN_MAX_ARGS  4096
 +#define SPAWN_MAX_ENVS  4096
++
++#define SPAWN_STACK_BITMAP_BITS 1024
 +
 +#define spwn_log(fmt) "[spawn]: " fmt
 +
@@ -219,21 +230,25 @@ index 000000000..0e1edba8f
 +	struct spawn_fd_block *fd_block;
 +	size_t fd_block_size;
 +
++    /*
++	 * Maximum allowed fd number for this spawn call.
++	 * Snapshot of RLIMIT_NOFILE taken once in parent context.
++	 *
++	 * Valid fd numbers are:
++	 *   0 <= fd < max_fd
++	 */
++	unsigned long max_fd;
++
++	/*
++	 * Maximum dst_fd mentioned in SPAWN_ATTR_FD.
++	 * Used to allocate fd dependency bitmaps with exact size.
++	 */
++	unsigned int max_dst_fd;
++
 +	int child_result;
 +
 +    struct completion child_ready;
 +};
-+
-+/*
-+ * Return kernel pointer into copied spawn buffer, with range checks
-+ */
-+static inline void *spawn_ptr(struct spawn_data *d, size_t offset, size_t len)
-+{
-+	if (len > d->spawn_payload_size - offset)
-+		return NULL;
-+
-+	return d->spawn_payload + offset;
-+}
 +
 +/*
 + * Free only kernel-owned temporary objects.
@@ -248,6 +263,22 @@ index 000000000..0e1edba8f
 +	kfree(d->spawn_payload);
 +	kfree(d);
 +}
++
++// =======================================================================================
++//                                     PARSING STUFF                                     
++// =======================================================================================
++
++/*
++ * Return kernel pointer into copied spawn buffer, with range checks
++ */
++static inline void *spawn_ptr(struct spawn_data *d, size_t offset, size_t len)
++{
++	if (len > d->spawn_payload_size - offset)
++		return NULL;
++
++	return d->spawn_payload + offset;
++}
++
 +
 +/*
 + * Validate and parse SPAWN_ATTR_PATH.
@@ -431,6 +462,17 @@ index 000000000..0e1edba8f
 +	return 0;
 +}
 +
++static inline int spawn_validate_fd_number(struct spawn_data *d, int fd)
++{
++	if (fd < 0)
++		return -EBADF;
++
++	if ((unsigned long)fd >= d->max_fd)
++		return -EBADF;
++
++	return 0;
++}
++
 +/*
 + * Validate and remember SPAWN_ATTR_FD.
 + */
@@ -439,7 +481,11 @@ index 000000000..0e1edba8f
 +			  size_t payload_size)
 +{
 +	struct spawn_fd_block *fb;
-+    size_t fd_block_size;
++	struct spawn_fd_entry *entries;
++	size_t entries_size;
++	unsigned int max_dst_fd = 0;
++	u64 i;
++	int ret;
 +
 +	if (payload_size < sizeof(*fb))
 +		return -EINVAL;
@@ -448,16 +494,54 @@ index 000000000..0e1edba8f
 +	if (!fb)
 +		return -EINVAL;
 +
-+	if (fb->size > payload_size - sizeof(*fb))
++	if (fb->size != payload_size - sizeof(*fb))
 +		return -EINVAL;
 +
-+    fd_block_size = fb->count * sizeof(struct spawn_fd_entry);
++	if (fb->count > SIZE_MAX / sizeof(struct spawn_fd_entry))
++		return -E2BIG;
 +
-+    if (fd_block_size > payload_size - sizeof(*fb))
++	entries_size = fb->count * sizeof(struct spawn_fd_entry);
++
++	if (entries_size > fb->size)
 +		return -EINVAL;
++
++	entries = (struct spawn_fd_entry *)(fb + 1);
++
++	for (i = 0; i < fb->count; i++) {
++		struct spawn_fd_entry *e = &entries[i];
++
++		ret = spawn_validate_fd_number(d, e->dst_fd);
++		if (ret)
++			return ret;
++
++		if ((unsigned int)e->dst_fd > max_dst_fd)
++			max_dst_fd = e->dst_fd;
++
++		switch (e->entry_type) {
++		case SPAWN_FD_INHERIT:
++		case SPAWN_FD_DUP:
++			ret = spawn_validate_fd_number(d, e->src_fd);
++			if (ret)
++				return ret;
++			break;
++
++		case SPAWN_FD_OPEN:
++			/*
++			 * path_off is checked later, when path_strings_size
++			 * is known.
++			 */
++			if (e->mode & ~07777)
++				return -EINVAL;
++			break;
++
++		default:
++			return -EINVAL;
++		}
++	}
 +
 +	d->fd_block = fb;
-+	d->fd_block_size = fd_block_size;
++	d->fd_block_size = entries_size;
++	d->max_dst_fd = max_dst_fd;
 +
 +	return 0;
 +}
@@ -595,8 +679,8 @@ index 000000000..0e1edba8f
 +			return -ENOMEM;
 +	}
 +
-+    pr_debug(spwn_log("no ARGV attr provided\n"));
-+	return 0;
++    pr_debug(spwn_log("parse completed successfully\n"));
++    return 0;
 +}
 +
 +static struct spawn_data *spawn_copy_from_user(struct spawn_args __user *uargs)
@@ -628,6 +712,8 @@ index 000000000..0e1edba8f
 +	d->spawn_payload_size = hdr.size;
 +	d->child_result = -EINPROGRESS;
 +
++    d->max_fd = rlimit(RLIMIT_NOFILE);
++
 +	d->spawn_payload = kmalloc(d->spawn_payload_size, GFP_KERNEL);
 +	if (!d->spawn_payload) {
 +		kfree(d);
@@ -649,6 +735,10 @@ index 000000000..0e1edba8f
 +	return d;
 +}
 +
++// =======================================================================================
++//                                        FD STUFF                                        
++// =======================================================================================
++
 +static inline struct files_struct *spawn_swap_current_files(struct files_struct *new_files)
 +{
 +	struct task_struct *tsk = current;
@@ -662,6 +752,96 @@ index 000000000..0e1edba8f
 +	return old_files;
 +}
 +
++// actually we dont need locking here, since we are building new fd table solely
++static struct file *spawn_get_file_from_files(struct files_struct *files,
++					      int fd)
++{
++	struct file *file;
++
++	if (fd < 0)
++		return NULL;
++
++    spin_lock(&files->file_lock);
++	file = files_lookup_fd_locked(files, fd);
++	if (file)
++		get_file(file);
++	spin_unlock(&files->file_lock);
++
++	return file;
++}
++
++static int spawn_fd_apply_inherit(struct spawn_fd_entry *e,
++				  struct files_struct *old_files)
++{
++	struct file *file;
++	int ret;
++
++	file = spawn_get_file_from_files(old_files, e->src_fd);
++	if (!file)
++		return -EBADF;
++
++	ret = replace_fd(e->dst_fd, file, 0);
++	fput(file);
++
++	return ret;
++}
++
++static int spawn_fd_apply_dup(struct spawn_fd_entry *e)
++{
++	struct file *file;
++	int ret;
++
++	file = spawn_get_file_from_files(current->files, e->src_fd);
++	if (!file)
++		return -EBADF;
++
++	ret = replace_fd(e->dst_fd, file, 0);
++	fput(file);
++
++	return ret;
++}
++
++static int spawn_fd_apply_open(struct spawn_fd_entry *e,
++			       char *path_strings,
++			       size_t path_strings_size)
++{
++	struct file *file;
++	char *path;
++	int ret;
++
++	if (e->path_off >= path_strings_size)
++		return -EINVAL;
++
++	path = path_strings + e->path_off;
++
++	if (!memchr(path, '\0', path_strings_size - e->path_off))
++		return -EINVAL;
++
++	if (e->mode & ~07777)
++		return -EINVAL;
++
++	file = filp_open(path, e->open_flags, e->mode);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++
++	ret = replace_fd(e->dst_fd, file, 0);
++	fput(file);
++
++	pr_debug(spwn_log("OPEN current comm=%s pid=%d euid=%u egid=%u fsuid=%u fsgid=%u path=\"%s\" flags=0x%x mode=0%o -> new[%d]\n"),
++		 current->comm,
++		 task_pid_nr(current),
++		 from_kuid(&init_user_ns, current_euid()),
++		 from_kgid(&init_user_ns, current_egid()),
++		 from_kuid(&init_user_ns, current_fsuid()),
++		 from_kgid(&init_user_ns, current_fsgid()),
++		 path,
++		 e->open_flags,
++		 e->mode,
++		 e->dst_fd);
++
++	return ret;
++}
++
 +static int spawn_apply_fd_entries(struct spawn_data *d,
 +				  struct files_struct *old_files)
 +{
@@ -670,7 +850,24 @@ index 000000000..0e1edba8f
 +	char *path_strings;
 +	size_t entries_size = d->fd_block_size;
 +	size_t path_strings_size;
-+    u64 i;
++
++	DECLARE_BITMAP(ready_stack, SPAWN_STACK_BITMAP_BITS);
++	DECLARE_BITMAP(written_stack, SPAWN_STACK_BITMAP_BITS);
++	DECLARE_BITMAP(dup_done_stack, SPAWN_STACK_BITMAP_BITS);
++
++	unsigned long *ready = NULL;
++	unsigned long *written = NULL;
++	unsigned long *dup_done = NULL;
++
++	bool ready_heap = false;
++	bool written_heap = false;
++	bool dup_done_heap = false;
++
++	unsigned int fd_bitmap_bits;
++	u64 dup_count = 0;
++	u64 done_count = 0;
++	u64 i;
++	int ret = 0;
 +
 +	if (!fb)
 +		return 0;
@@ -679,63 +876,189 @@ index 000000000..0e1edba8f
 +	path_strings = (char *)entries + entries_size;
 +	path_strings_size = fb->size - entries_size;
 +
-+	pr_debug(spwn_log("fd: applying %llu entries\n"), fb->count);
++	/*
++	 * Bitmaps only need to cover declared destination fd range.
++	 * Since DUP sources must refer to newly declared fds, any DUP source
++	 * outside this range is an unresolved dependency.
++	 */
++	fd_bitmap_bits = d->max_dst_fd + 1;
 +
++	if (fd_bitmap_bits <= SPAWN_STACK_BITMAP_BITS) {
++		bitmap_zero(ready_stack, SPAWN_STACK_BITMAP_BITS);
++		bitmap_zero(written_stack, SPAWN_STACK_BITMAP_BITS);
++
++		ready = ready_stack;
++		written = written_stack;
++	} else {
++		ready = bitmap_zalloc(fd_bitmap_bits, GFP_KERNEL);
++		if (!ready)
++			return -ENOMEM;
++
++		ready_heap = true;
++
++		written = bitmap_zalloc(fd_bitmap_bits, GFP_KERNEL);
++		if (!written) {
++			ret = -ENOMEM;
++			goto out;
++		}
++
++		written_heap = true;
++	}
++
++	if (fb->count <= SPAWN_STACK_BITMAP_BITS) {
++		bitmap_zero(dup_done_stack, SPAWN_STACK_BITMAP_BITS);
++		dup_done = dup_done_stack;
++	} else {
++		dup_done = bitmap_zalloc(fb->count, GFP_KERNEL);
++		if (!dup_done) {
++			ret = -ENOMEM;
++			goto out;
++		}
++
++		dup_done_heap = true;
++	}
++
++	pr_debug(spwn_log("fd: applying %llu entries, max_fd=%lu, max_dst_fd=%u, bitmap_bits=%u\n"),
++		 fb->count, d->max_fd, d->max_dst_fd, fd_bitmap_bits);
++
++	/*
++	 * First pass:
++	 *   - reject duplicate writers to the same dst_fd;
++	 *   - apply OPEN and INHERIT immediately;
++	 *   - defer DUP until its source becomes ready.
++	 */
 +	for (i = 0; i < fb->count; i++) {
-+	    struct spawn_fd_entry *e = &entries[i];
++		struct spawn_fd_entry *e = &entries[i];
 +
-+		if (e->dst_fd < 0)
-+			return -EBADF;
++		if (test_bit(e->dst_fd, written)) {
++			pr_debug(spwn_log("fd[%llu]: duplicate writer for dst=%d\n"),
++				 i, e->dst_fd);
++			ret = -EINVAL;
++			goto out;
++		}
++
++		set_bit(e->dst_fd, written);
 +
 +		switch (e->entry_type) {
 +		case SPAWN_FD_INHERIT:
-+			/*
-+			 * TODO:
-+			 *   Take file from old_files at e->src_fd
-+			 *   and install it into current->files at e->dst_fd.
-+			 *
-+			 * Intended semantics:
-+			 *   new_table[e->dst_fd] = old_table[e->src_fd]
-+			 */
-+			pr_debug(spwn_log("fd[%llu]: INHERIT src=%d -> dst=%d\n"),
++			ret = spawn_validate_fd_number(d, e->src_fd);
++			if (ret)
++				goto out;
++
++			ret = spawn_fd_apply_inherit(e, old_files);
++			if (ret)
++				goto out;
++
++			set_bit(e->dst_fd, ready);
++
++			pr_debug(spwn_log("fd[%llu]: INHERIT old[%d] -> new[%d]\n"),
 +				 i, e->src_fd, e->dst_fd);
 +			break;
 +
-+		case SPAWN_FD_DUP:
-+			/*
-+			 * TODO:
-+			 *   Duplicate already-created fd from current->files
-+			 *   or duplicate source from old_files, depending on
-+			 *   final semantics.
-+			 *
-+			 * Current placeholder treats src_fd as source fd.
-+			 */
-+			pr_debug(spwn_log("fd[%llu]: DUP src=%d -> dst=%d\n"),
-+				i, e->src_fd, e->dst_fd);
++		case SPAWN_FD_OPEN:
++			ret = spawn_fd_apply_open(e, path_strings, path_strings_size);
++			if (ret)
++				goto out;
++
++			set_bit(e->dst_fd, ready);
++
++			pr_debug(spwn_log("fd[%llu]: OPEN off=%u flags=0x%x mode=0%o -> new[%d]\n"),
++				 i, e->path_off, e->open_flags, e->mode, e->dst_fd);
 +			break;
 +
-+		case SPAWN_FD_OPEN:
++		case SPAWN_FD_DUP:
++			ret = spawn_validate_fd_number(d, e->src_fd);
++			if (ret)
++				goto out;
++
 +			/*
-+			 * path_off is relative to path_strings.
++			 * DUP works only inside the newly constructed table.
++			 * Therefore its source must be representable in the
++			 * declared dst fd bitmap range.
 +			 */
-+			if (e->path_off >= path_strings_size)
-+				return -EINVAL;
++			if ((unsigned int)e->src_fd >= fd_bitmap_bits) {
++				pr_debug(spwn_log("fd[%llu]: DUP source %d is outside declared destination range\n"),
++					 i, e->src_fd);
++				ret = -EINVAL;
++				goto out;
++			}
 +
-+			if (!memchr(path_strings + e->path_off, '\0',
-+				    path_strings_size - e->path_off))
-+				return -EINVAL;
++			dup_count++;
 +
-+			pr_debug("[spawn] fd[%llu]: OPEN path=\"%s\" -> dst=%d\n",
-+				i, path_strings + e->path_off, e->dst_fd);
++			pr_debug(spwn_log("fd[%llu]: DUP deferred new[%d] -> new[%d]\n"),
++				 i, e->src_fd, e->dst_fd);
 +			break;
 +
 +		default:
-+			pr_debug("[spawn] fd[%llu]: invalid type=%u\n", i, e->entry_type);
-+			return -EINVAL;
++			pr_debug(spwn_log("fd[%llu]: invalid type=%u\n"),
++				 i, e->entry_type);
++			ret = -EINVAL;
++			goto out;
 +		}
 +	}
 +
-+	return 0;
++	/*
++	 * Fixed-point pass for DUP entries.
++	 *
++	 * A DUP can be applied only when its source fd is already ready
++	 * in the newly constructed fd table.
++	 */
++	while (done_count < dup_count) {
++		bool progress = false;
++
++		for (i = 0; i < fb->count; i++) {
++			struct spawn_fd_entry *e = &entries[i];
++
++			if (e->entry_type != SPAWN_FD_DUP)
++				continue;
++
++			if (test_bit(i, dup_done))
++				continue;
++
++			if (!test_bit(e->src_fd, ready))
++				continue;
++
++			ret = spawn_fd_apply_dup(e);
++			if (ret)
++				goto out;
++
++			set_bit(e->dst_fd, ready);
++			set_bit(i, dup_done);
++
++			done_count++;
++			progress = true;
++
++			pr_debug(spwn_log("fd[%llu]: DUP applied new[%d] -> new[%d]\n"),
++				 i, e->src_fd, e->dst_fd);
++		}
++
++		if (!progress) {
++			for (i = 0; i < fb->count; i++) {
++				struct spawn_fd_entry *e = &entries[i];
++
++				if (e->entry_type == SPAWN_FD_DUP &&
++				    !test_bit(i, dup_done)) {
++					pr_debug(spwn_log("fd[%llu]: unresolved DUP dependency new[%d] -> new[%d]\n"),
++						 i, e->src_fd, e->dst_fd);
++				}
++			}
++
++			ret = -EINVAL;
++			goto out;
++		}
++	}
++
++out:
++	if (dup_done_heap)
++		bitmap_free(dup_done);
++
++	if (written_heap)
++		bitmap_free(written);
++
++	if (ready_heap)
++		bitmap_free(ready);
++
++	return ret;
 +}
 +
 +/*
@@ -743,40 +1066,41 @@ index 000000000..0e1edba8f
 + */
 +static int spawn_apply_fd_table(struct spawn_data *d)
 +{
-+	struct files_struct *old_files;
-+	struct files_struct *new_files;
-+	int ret = 0;
++       struct files_struct *old_files;
++       struct files_struct *new_files;
++       int ret = 0;
 +
-+	if (!d->fd_block)
-+		return 0;
++       if (!d->fd_block)
++               return 0;
 +
-+	new_files = alloc_empty_files_struct();
-+	if (IS_ERR(new_files))
-+		return PTR_ERR(new_files);
++       new_files = alloc_empty_files_struct();
++       if (IS_ERR(new_files))
++               return PTR_ERR(new_files);
 +
-+	old_files = spawn_swap_current_files(new_files);
++       old_files = spawn_swap_current_files(new_files);
 +
-+	ret = spawn_apply_fd_entries(d, old_files);
-+	if (ret) {
-+		/*
-+		 * On failure, restore original fd table so child exits with
-+		 * a valid files_struct. Then drop the failed new table.
-+		 */
-+		struct files_struct *failed_new;
++       ret = spawn_apply_fd_entries(d, old_files);
++       if (ret) {
++               /*
++                * On failure, restore original fd table so child exits with
++                * a valid files_struct. Then drop the failed new table.
++                */
++               struct files_struct *failed_new;
 +
-+		failed_new = spawn_swap_current_files(old_files);
-+		put_files_struct(failed_new);
-+		return ret;
-+	}
++               failed_new = spawn_swap_current_files(old_files);
++               put_files_struct(failed_new);
++               return ret;
++       }
 +
-+	/*
-+	 * Success: current->files is the newly built table.
-+	 * Drop the old cloned table.
-+	 */
-+	put_files_struct(old_files);
++       /*
++        * Success: current->files is the newly built table.
++        * Drop the old cloned table.
++        */
++       put_files_struct(old_files);
 +
-+	return 0;
++       return 0;
 +}
++
 +
 +/*
 + * Child trampoline.
@@ -804,14 +1128,17 @@ index 000000000..0e1edba8f
 +
 +	if (ret < 0) {
 +		d->child_result = ret;
++        complete(&d->child_ready);
 +		pr_debug(spwn_log("child: exec failed: %d\n"), ret);
 +		do_exit(127 << 8);
 +	}
 +
-+	/*
-+	 * Success
-+	 */
-+	d->child_result = 0;
++/*
++ * On success, kernel_execve() has already copied path, argv and envp
++ * into the new process image. Therefore it is safe to notify the parent:
++ * after this point the child must not access spawn_data anymore.
++ */
++    d->child_result = 0;
 +    complete(&d->child_ready);
 +
 +	pr_debug(spwn_log("child: exec prepared successfully\n"));

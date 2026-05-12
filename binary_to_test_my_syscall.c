@@ -154,19 +154,33 @@ int main(void)
     off += sizeof(*fd_attr);
 
     {
-        struct spawn_fd_entry fd_entry = {
+        struct spawn_fd_entry fd_entry_0 = {
             .dst_fd = 0,
             .entry_type = SPAWN_FD_INHERIT,
             .src_fd = 0,
         };
 
+        struct spawn_fd_entry fd_entry_1 = {
+            .dst_fd = 1,
+            .entry_type = SPAWN_FD_INHERIT,
+            .src_fd = 1,
+        };
+
+        struct spawn_fd_entry fd_entry_2 = {
+            .dst_fd = 2,
+            .entry_type = SPAWN_FD_INHERIT,
+            .src_fd = 2,
+        };
+
         struct spawn_fd_block fd_block = {
-            .count = 1,
-            .size = sizeof(struct spawn_fd_entry),
+            .count = 3,
+            .size = sizeof(struct spawn_fd_entry) * 3,
         };
 
         append_bytes(payload, &off, &fd_block, sizeof(fd_block));
-        append_bytes(payload, &off, &fd_entry, sizeof(fd_entry));
+        append_bytes(payload, &off, &fd_entry_0, sizeof(fd_entry_0));
+        append_bytes(payload, &off, &fd_entry_1, sizeof(fd_entry_1));
+        append_bytes(payload, &off, &fd_entry_2, sizeof(fd_entry_2));
     }
 
     /*
