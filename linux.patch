@@ -79,10 +79,10 @@ index 02bd6ddb6..725fc831a 100644
  #endif
 diff --git a/include/uapi/linux/spawn.h b/include/uapi/linux/spawn.h
 new file mode 100644
-index 000000000..c18bde2c5
+index 000000000..ac2488d73
 --- /dev/null
 +++ b/include/uapi/linux/spawn.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,121 @@
 +#ifndef _UAPI_LINUX_SPAWN_H
 +#define _UAPI_LINUX_SPAWN_H
 +
@@ -99,10 +99,12 @@ index 000000000..c18bde2c5
 +struct spawn_attr {
 +    __u64 next_attr_offset; /* zero in last attrubute */
 +    __u32 type;
-+        #define SPAWN_ATTR_PATH  1
-+        #define SPAWN_ATTR_ARGS  2
-+        #define SPAWN_ATTR_ENVP  3
-+        #define SPAWN_ATTR_FD    4
++        #define SPAWN_ATTR_PATH       1
++        #define SPAWN_ATTR_ARGS       2
++        #define SPAWN_ATTR_ENVP       3
++        #define SPAWN_ATTR_FD         4
++        #define SPAWN_ATTR_FS_CONTEXT 5
++        #define SPAWN_ATTR_SIGMASK    6
 +};
 +
 +/* PATH: 
@@ -160,6 +162,47 @@ index 000000000..c18bde2c5
 +    };
 +};
 +
++/*
++ * FS_CONTEXT:
++ * [spawn_attr][spawn_fs_context_block][char path_strings[]]
++ */
++struct spawn_fs_context_block {
++    __u64 flags;
++        #define SPAWN_FS_SET_CWD    (1ULL << 0)
++        #define SPAWN_FS_SET_ROOT   (1ULL << 1)
++        #define SPAWN_FS_SET_UMASK  (1ULL << 2)
++
++    __u32 cwd_path_off;   /* valid if SPAWN_FS_SET_CWD */
++    __u32 root_path_off;  /* valid if SPAWN_FS_SET_ROOT */
++
++    __u32 umask;          /* valid if SPAWN_FS_SET_UMASK */
++    __u32 reserved;
++
++    __u64 path_strings_size;
++};
++
++/*
++ * SIGMASK:
++ * [spawn_attr][spawn_sigmask_block]
++ *
++ * If absent, signal mask is inherited.
++ */
++struct spawn_sigmask_block {
++    __u32 action;
++        #define SPAWN_SIGMASK_INHERIT   0
++        #define SPAWN_SIGMASK_RECREATE  1
++
++    __u32 flags;
++
++    /*
++     * For PoC: first 64 signal numbers.
++     *
++     * Bit N corresponds to signal N.
++     * Signal 0 is unused.
++     */
++    __u64 blocked_mask;
++};
++
 +#endif /* _UAPI_LINUX_SPAWN_H */
 diff --git a/kernel/Makefile b/kernel/Makefile
 index 678598201..acf67c65f 100644
@@ -177,10 +220,10 @@ index 678598201..acf67c65f 100644
  obj-$(CONFIG_VHOST_TASK) += vhost_task.o
 diff --git a/kernel/sys_spawn.c b/kernel/sys_spawn.c
 new file mode 100644
-index 000000000..ce13865ea
+index 000000000..7782e8442
 --- /dev/null
 +++ b/kernel/sys_spawn.c
-@@ -0,0 +1,1014 @@
+@@ -0,0 +1,1321 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +#include <linux/syscalls.h>
@@ -200,13 +243,17 @@ index 000000000..ce13865ea
 +#include <linux/uidgid.h>
 +#include <linux/resource.h>
 +#include <linux/bitmap.h>
++#include <linux/namei.h>
++#include <linux/fs_struct.h>
 +
 +#include <uapi/linux/spawn.h>
 +
-+#define SPAWN_PARSED_PATH   (1)
-+#define SPAWN_PARSED_ARGS   (1 << 1)
-+#define SPAWN_PARSED_ENVP   (1 << 2)
-+#define SPAWN_PARSED_FD     (1 << 3)
++#define SPAWN_PARSED_PATH       (1)
++#define SPAWN_PARSED_ARGS       (1 << 1)
++#define SPAWN_PARSED_ENVP       (1 << 2)
++#define SPAWN_PARSED_FD         (1 << 3)
++#define SPAWN_PARSED_FS_CONTEXT (1 << 4)
++#define SPAWN_PARSED_SIGMASK    (1 << 5)
 +
 +#define SPAWN_MAX_SIZE  (1UL << 20)
 +#define SPAWN_MAX_ARGS  4096
@@ -229,21 +276,22 @@ index 000000000..ce13865ea
 +
 +	struct spawn_fd_block *fd_block;
 +	size_t fd_block_size;
-+
 +    /*
 +	 * Maximum allowed fd number for this spawn call.
 +	 * Snapshot of RLIMIT_NOFILE taken once in parent context.
-+	 *
-+	 * Valid fd numbers are:
-+	 *   0 <= fd < max_fd
 +	 */
 +	unsigned long max_fd;
-+
 +	/*
 +	 * Maximum dst_fd mentioned in SPAWN_ATTR_FD.
 +	 * Used to allocate fd dependency bitmaps with exact size.
 +	 */
 +	unsigned int max_dst_fd;
++
++    struct spawn_fs_context_block *fs_context;
++    char *fs_path_strings;
++    size_t fs_path_strings_size;
++
++    struct spawn_sigmask_block *sigmask_block;
 +
 +	int child_result;
 +
@@ -547,6 +595,119 @@ index 000000000..ce13865ea
 +}
 +
 +/*
++ * Validate and parse SPAWN_ATTR_FS_CONTEXT.
++ *
++ * Expected layout:
++ *
++ *   [struct spawn_fs_context_block]
++ *   [char path_strings[]]
++ */
++static int spawn_parse_fs_context(struct spawn_data *d,
++				  size_t payload_off,
++				  size_t payload_size)
++{
++	struct spawn_fs_context_block *fb;
++	char *path_strings;
++	u64 allowed_flags;
++
++	allowed_flags = SPAWN_FS_SET_CWD |
++			SPAWN_FS_SET_ROOT |
++			SPAWN_FS_SET_UMASK;
++
++	if (payload_size < sizeof(*fb))
++		return -EINVAL;
++
++	fb = spawn_ptr(d, payload_off, sizeof(*fb));
++	if (!fb)
++		return -EINVAL;
++
++	if (fb->flags & ~allowed_flags)
++		return -EINVAL;
++
++	if (fb->reserved != 0)
++		return -EINVAL;
++
++	if (fb->path_strings_size > payload_size - sizeof(*fb))
++		return -EINVAL;
++
++	path_strings = (char *)(fb + 1);
++
++	if (fb->flags & SPAWN_FS_SET_CWD) {
++		if (fb->cwd_path_off >= fb->path_strings_size)
++			return -EINVAL;
++
++		if (!memchr(path_strings + fb->cwd_path_off, '\0',
++			    fb->path_strings_size - fb->cwd_path_off))
++			return -EINVAL;
++	}
++
++	if (fb->flags & SPAWN_FS_SET_ROOT) {
++		if (fb->root_path_off >= fb->path_strings_size)
++			return -EINVAL;
++
++		if (!memchr(path_strings + fb->root_path_off, '\0',
++			    fb->path_strings_size - fb->root_path_off))
++			return -EINVAL;
++	}
++
++	if (!(fb->flags & (SPAWN_FS_SET_CWD | SPAWN_FS_SET_ROOT)) &&
++	    fb->path_strings_size != 0)
++		return -EINVAL;
++
++	if (fb->flags & SPAWN_FS_SET_UMASK) {
++		if (fb->umask & ~0777)
++			return -EINVAL;
++	}
++
++	d->fs_context = fb;
++	d->fs_path_strings = path_strings;
++	d->fs_path_strings_size = fb->path_strings_size;
++
++	return 0;
++}
++
++static int spawn_parse_sigmask(struct spawn_data *d,
++			       size_t payload_off,
++			       size_t payload_size)
++{
++	struct spawn_sigmask_block *sb;
++
++	if (payload_size != sizeof(*sb))
++		return -EINVAL;
++
++	sb = spawn_ptr(d, payload_off, sizeof(*sb));
++	if (!sb)
++		return -EINVAL;
++
++	if (sb->flags != 0)
++		return -EINVAL;
++
++	switch (sb->action) {
++	case SPAWN_SIGMASK_INHERIT:
++		break;
++
++	case SPAWN_SIGMASK_RECREATE:
++		/*
++		 * Do not allow blocking SIGKILL or SIGSTOP.
++		 * They cannot be blocked by normal sigprocmask either.
++		 */
++		if (sb->blocked_mask & BIT_ULL(SIGKILL))
++			return -EINVAL;
++
++		if (sb->blocked_mask & BIT_ULL(SIGSTOP))
++			return -EINVAL;
++
++		break;
++
++	default:
++		return -EINVAL;
++	}
++
++	d->sigmask_block = sb;
++	return 0;
++}
++
++/*
 + * Walk linked attribute chain inside copied spawn payload.
 + *
 + * Attribute chain starts immediately after struct spawn_args.
@@ -644,6 +805,26 @@ index 000000000..ce13865ea
 +			ret = spawn_parse_fd(d, payload_off, payload_size);
 +            parse_state |= SPAWN_PARSED_FD;
 +			break;
++
++        case SPAWN_ATTR_FS_CONTEXT:
++	        if (parse_state & SPAWN_PARSED_FS_CONTEXT) {
++		        pr_debug(spwn_log("parse at %lu: double occurance of FS_CONTEXT attr\n"), attr_off);
++		        return -EINVAL;
++	        }
++
++	        ret = spawn_parse_fs_context(d, payload_off, payload_size);
++	        parse_state |= SPAWN_PARSED_FS_CONTEXT;
++	        break;
++
++        case SPAWN_ATTR_SIGMASK:
++	        if (parse_state & SPAWN_PARSED_SIGMASK) {
++		        pr_debug(spwn_log("parse at %lu: double occurance of SIGMASK attr\n"), attr_off);
++		        return -EINVAL;
++	        }
++
++	ret = spawn_parse_sigmask(d, payload_off, payload_size);
++	parse_state |= SPAWN_PARSED_SIGMASK;
++	break;
 +
 +		default:
 +            pr_debug(spwn_log("parse at %lu: unknown attr type=%u\n"), attr_off, attr->type);
@@ -1101,6 +1282,155 @@ index 000000000..ce13865ea
 +       return 0;
 +}
 +
++// =======================================================================================
++//                                        FS STUFF                                        
++// =======================================================================================
++
++static int spawn_set_cwd(const char *path_str)
++{
++	struct path path;
++	int ret;
++
++	ret = kern_path(path_str, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
++	if (ret)
++		return ret;
++
++	set_fs_pwd(current->fs, &path);
++	path_put(&path);
++
++	return 0;
++}
++
++static int spawn_set_root_and_maybe_cwd(const char *path_str, bool set_cwd_to_root)
++{
++	struct path path;
++	int ret;
++
++	ret = kern_path(path_str, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path);
++	if (ret)
++		return ret;
++
++	set_fs_root(current->fs, &path);
++
++	/*
++	 * Safer chroot-like semantics:
++	 * if root is recreated and cwd is not explicitly recreated,
++	 * make cwd equal to the new root as well.
++	 */
++	if (set_cwd_to_root)
++		set_fs_pwd(current->fs, &path);
++
++	path_put(&path);
++
++	return 0;
++}
++
++static void spawn_set_umask(unsigned int mask)
++{
++	struct fs_struct *fs = current->fs;
++
++	write_seqlock(&fs->seq);
++	fs->umask = mask & 0777;
++	write_sequnlock(&fs->seq);
++}
++
++static int spawn_apply_fs_context(struct spawn_data *d)
++{
++	struct spawn_fs_context_block *fb = d->fs_context;
++	char *cwd = NULL;
++	char *root = NULL;
++	int ret;
++
++	if (!fb)
++		return 0;
++
++	if (fb->flags & SPAWN_FS_SET_CWD)
++		cwd = d->fs_path_strings + fb->cwd_path_off;
++
++	if (fb->flags & SPAWN_FS_SET_ROOT)
++		root = d->fs_path_strings + fb->root_path_off;
++
++	/*
++	 * Apply root before cwd.
++	 *
++	 * If root is changed and cwd is not explicitly changed, also move cwd
++	 * to the new root. This avoids keeping cwd outside the new root.
++	 */
++	if (root) {
++		ret = spawn_set_root_and_maybe_cwd(root, cwd == NULL);
++		if (ret) {
++			pr_debug(spwn_log("fs: set root \"%s\" failed: %d\n"),
++				 root, ret);
++			return ret;
++		}
++
++		pr_debug(spwn_log("fs: root set to \"%s\"\n"), root);
++	}
++
++	if (cwd) {
++		ret = spawn_set_cwd(cwd);
++		if (ret) {
++			pr_debug(spwn_log("fs: set cwd \"%s\" failed: %d\n"),
++				 cwd, ret);
++			return ret;
++		}
++
++		pr_debug(spwn_log("fs: cwd set to \"%s\"\n"), cwd);
++	}
++
++	if (fb->flags & SPAWN_FS_SET_UMASK) {
++		spawn_set_umask(fb->umask);
++
++		pr_debug(spwn_log("fs: umask set to 0%o\n"), fb->umask);
++	}
++
++	return 0;
++}
++// =======================================================================================
++//                                   SIGNAL MASK STUFF                                   
++// =======================================================================================
++
++static int spawn_apply_sigmask(struct spawn_data *d)
++{
++	struct spawn_sigmask_block *sb = d->sigmask_block;
++	sigset_t new_blocked;
++	unsigned long mask;
++
++	if (!sb)
++		return 0;
++
++	if (sb->action == SPAWN_SIGMASK_INHERIT)
++		return 0;
++
++	if (sb->action != SPAWN_SIGMASK_RECREATE)
++		return -EINVAL;
++
++	mask = sb->blocked_mask;
++
++	sigemptyset(&new_blocked);
++
++	/*
++	 * Signal numbers start from 1.
++	 * Bit N corresponds to signal N.
++	 */
++	new_blocked.sig[0] = mask;
++
++	sigdelsetmask(&new_blocked, sigmask(SIGKILL) | sigmask(SIGSTOP));
++
++	spin_lock_irq(&current->sighand->siglock);
++	current->blocked = new_blocked;
++	recalc_sigpending();
++	spin_unlock_irq(&current->sighand->siglock);
++
++	pr_debug(spwn_log("sigmask: recreated blocked_mask=0x%llx\n"),
++		 sb->blocked_mask);
++
++	return 0;
++}
++
++// =======================================================================================
++//                                 PROCESS CREATION STUFF                                 
++// =======================================================================================
 +
 +/*
 + * Child trampoline.
@@ -1113,12 +1443,32 @@ index 000000000..ce13865ea
 +
 +	pr_debug(spwn_log("child: started\n"));
 +
++    ret = spawn_apply_fs_context(d);
++    if (ret) {
++	    d->child_result = ret;
++	    complete(&d->child_ready);
++
++	    pr_debug(spwn_log("child: fs context setup failed: %d\n"), ret);
++	    do_exit(127 << 8);
++    }
++
 +	ret = spawn_apply_fd_table(d);
 +	if (ret) {
 +		d->child_result = ret;
++	    complete(&d->child_ready);
++
 +		pr_debug(spwn_log("child: fd setup failed: %d\n"), ret);
 +		do_exit(127 << 8);
 +	}
++
++    ret = spawn_apply_sigmask(d);
++    if (ret) {
++	    d->child_result = ret;
++	    complete(&d->child_ready);
++
++	    pr_debug(spwn_log("child: sigmask setup failed: %d\n"), ret);
++	    do_exit(127 << 8);
++    }
 +
 +	pr_debug(spwn_log("child: exec %s\n"), d->path);
 +
