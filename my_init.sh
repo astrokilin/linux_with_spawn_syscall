@@ -46,16 +46,45 @@ enable_spawn_debug() {
     log "failed to enable dynamic debug for sys_spawn"
 }
 
-# Mount filesystems
+# ==========================================================
+#              MOUNTING AND DEVICE SETUP STUFF              
+# ==========================================================
+
 log "mounting /proc"
 mount -t proc none /proc || panic "failed to mount /proc"
 
 log "mounting /sys"
 mount -t sysfs none /sys || panic "failed to mount /sys"
 
-enable_spawn_debug
+log "creating basic device nodes"
 
-# Run your test
+mkdir -p /dev || panic "failed to create /dev"
+
+if ! mknod /dev/null c 1 3; then
+    log "/dev/null already exists or mknod failed"
+fi
+
+if ! chmod 666 /dev/null; then
+    log "chmod /dev/null failed"
+fi
+
+ls -l /dev/null || panic "/dev/null is missing"
+
+ENABLE_SPAWN_DEBUG=0
+
+case "$ENABLE_SPAWN_DEBUG" in
+    1)
+        enable_spawn_debug
+        ;;
+    *)
+        log "spawn dynamic debug disabled"
+        ;;
+esac
+
+# ==========================================================
+#                      RUNNING TETSTS                      
+# ==========================================================
+
 log "running syscall test"
 if ! ./mytest; then
     panic "syscall test failed"
@@ -63,11 +92,16 @@ fi
 
 log "test completed successfully"
 
+# Run spawn benchmark
+log "running spawn benchmark suite"
+if ! ./spawn_benchmark suite 50 5; then
+    panic "spawn benchmark suite failed"
+fi
+
+log "spawn benchmark completed successfully"
+
 # Try to power off
 log "powering off"
-if ! poweroff -f; then
-    panic "poweroff failed"
-fi
 
 # Fallback (should not normally reach here)
 log "poweroff returned unexpectedly"

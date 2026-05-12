@@ -7,6 +7,8 @@ SHELL := /bin/bash
 SIMPLE_INIT := $(CURDIR)/my_init.sh
 TEST_BINARY_SRC := $(CURDIR)/binary_to_test_my_syscall.c
 TEST_CHILD_SRC := $(CURDIR)/binary_to_be_launched.c
+BENCH_CHILD_SRC := $(CURDIR)/bench_child.c
+SPAWN_BENCH_SRC := $(CURDIR)/spawn_benchmark.c
 KERNEL_PATCH := $(CURDIR)/linux.patch
 
 # ==========================================================
@@ -62,6 +64,9 @@ KERNEL_HEADERS := $(LINUX_OUT_RELEASE)/headers
 
 TEST_BINARY := $(APP)/mytest
 TEST_CHILD := $(APP)/hello_child
+
+BENCH_CHILD := $(APP)/bench_child
+SPAWN_BENCH := $(APP)/spawn_benchmark
 
 # ==========================================================
 #             rebuild kernel when patch changes
@@ -162,6 +167,14 @@ $(TEST_CHILD): $(BUILD)/musl/.built $(TEST_CHILD_SRC)
 	mkdir -p $(dir $@)
 	$(CC) -static $(TEST_CHILD_SRC) -I$(KERNEL_HEADERS)/include -o $@
 
+$(BENCH_CHILD): $(BUILD)/musl/.built $(BENCH_CHILD_SRC)
+	mkdir -p $(dir $@)
+	$(CC) -static $(BENCH_CHILD_SRC) -I$(KERNEL_HEADERS)/include -o $@
+
+$(SPAWN_BENCH): $(BUILD)/musl/.built $(SPAWN_BENCH_SRC)
+	mkdir -p $(dir $@)
+	$(CC) -static $(SPAWN_BENCH_SRC) -I$(KERNEL_HEADERS)/include -o $@
+
 # ==========================================================
 #                       Linux Kernel
 # ==========================================================
@@ -231,13 +244,19 @@ $(KERNEL_HEADERS)/.done: $(LINUX_OUT_RELEASE)/.prepared
 #                         INITRAMFS
 # ==========================================================
 
-$(INITRAMFS_IMG): $(BUSYBOX)/.built $(TEST_BINARY) $(TEST_CHILD) $(SIMPLE_INIT)
+$(INITRAMFS_IMG): $(BUSYBOX)/.built $(TEST_BINARY) $(TEST_CHILD) $(BENCH_CHILD) $(SPAWN_BENCH) $(SIMPLE_INIT)
 	mkdir -p $(INITRAMFS_DIR)/{bin,proc,sys,dev,sbin,usr/bin,usr/sbin}
 	cd $(BUSYBOX) && make CONFIG_PREFIX=$(INITRAMFS_DIR) install
 	cp $(TEST_BINARY) $(INITRAMFS_DIR)/
 	cp $(TEST_CHILD) $(INITRAMFS_DIR)/
+	cp $(BENCH_CHILD) $(INITRAMFS_DIR)/
+	cp $(SPAWN_BENCH) $(INITRAMFS_DIR)/
 	cp $(SIMPLE_INIT) $(INITRAMFS_DIR)/init
 	chmod +x $(INITRAMFS_DIR)/init
+	chmod +x $(INITRAMFS_DIR)/mytest
+	chmod +x $(INITRAMFS_DIR)/hello_child
+	chmod +x $(INITRAMFS_DIR)/bench_child
+	chmod +x $(INITRAMFS_DIR)/spawn_benchmark
 	cd $(INITRAMFS_DIR) && \
 	find . | cpio -o -H newc | gzip > $(INITRAMFS_IMG)
 
